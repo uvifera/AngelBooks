@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1B33" />
+      <stop offset="1" stop-color="#071426" />
+    </linearGradient>
+    <linearGradient id="rainbow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FF595E" />
+      <stop offset="0.2" stop-color="#FF9F1C" />
+      <stop offset="0.4" stop-color="#FFDE3D" />
+      <stop offset="0.6" stop-color="#63D471" />
+      <stop offset="0.8" stop-color="#4A90E2" />
+      <stop offset="1" stop-color="#9B5DE5" />
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+
+  <!-- open book -->
+  <path
+    d="M128 150c40-14 80-14 128 6 48-20 88-20 128-6v212c-40-16-80-16-128 4-48-20-88-20-128-4V150z"
+    fill="none"
+    stroke="#E8F1FF"
+    stroke-width="18"
+    stroke-linejoin="round"
+  />
+  <path d="M256 156v216" stroke="#E8F1FF" stroke-width="18" stroke-linecap="round" />
+
+  <!-- rainbow underline -->
+  <rect x="128" y="392" width="256" height="20" rx="10" fill="url(#rainbow)" />
+</svg>
