@@ -386,7 +386,7 @@ export function HomeView({ onOpenBook, onOpenSettings }: HomeViewProps) {
                     type="button"
                     onClick={(event) => requestDelete(event, primaryBook)}
                     aria-label={`Delete ${primaryBook.title}`}
-                    className="rounded-md px-1.5 py-0.5 text-[10px] text-dim/70 transition hover:text-red-300"
+                    className="flex min-h-[44px] min-w-[64px] items-center justify-center rounded-md px-3 text-[12px] text-dim/70 transition hover:text-red-300"
                   >
                     Remove
                   </button>
