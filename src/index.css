@@ -34,13 +34,16 @@ html,
 body,
 #root {
   height: 100%;
+  height: -webkit-fill-available;
+  height: 100dvh;
   max-height: 100%;
+  max-height: 100dvh;
 }
 
 body {
   margin: 0;
   overflow: hidden;
-  background: #000;
+  background: var(--ab-bg);
   color: var(--ab-text);
   font-family: Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui,
     sans-serif;

@@ -41,7 +41,7 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      <div className="fixed inset-0 flex justify-center overflow-hidden bg-black">
+      <div className="fixed inset-0 flex h-dvh justify-center overflow-hidden bg-canvas">
         <div className="relative flex h-full w-full max-w-[440px] flex-col overflow-hidden bg-canvas text-ink shadow-2xl transition-colors duration-300">
           {showSettings ? (
             <main className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain">

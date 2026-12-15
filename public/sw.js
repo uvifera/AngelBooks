@@ -1,4 +1,4 @@
-const CACHE = 'angelbooks-v1';
+const CACHE = 'angelbooks-v2';
 const PRECACHE = ['/', '/manifest.webmanifest', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {
