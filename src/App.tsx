@@ -58,7 +58,7 @@ export default function App() {
             <TextView onSelectTab={selectTab} />
           ) : (
             <>
-              <main className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[calc(76px+env(safe-area-inset-bottom))]">
+              <main className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain">
                 {tab === 'home' && (
                   <HomeView
                     onOpenBook={openBook}
