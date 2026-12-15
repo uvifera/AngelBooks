@@ -36,7 +36,7 @@ export function GalleryView() {
         </div>
       ) : (
         <video
-          src="/gallery.mp4"
+          src={`${import.meta.env.BASE_URL}gallery.mp4`}
           className="h-full w-full object-contain"
           muted
           loop
