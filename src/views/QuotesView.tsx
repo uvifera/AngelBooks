@@ -79,7 +79,7 @@ export function QuotesView() {
             </svg>
             <p className="font-display text-xl text-ink">No saved highlights yet</p>
             <p className="max-w-[260px] text-xs leading-[18px] text-dim">
-              Double-tap a word to select it, or long-press a passage, then choose “Translate” or “Quotes”.
+              Double-tap a word for its translation, or long-press a passage to translate or save it as a quote.
             </p>
           </div>
         ) : (

@@ -144,23 +144,6 @@ export function ReaderView({
     return next;
   }, [updateSelectionDraft]);
 
-  // Double-click / double-tap: select the word right away so the highlight and
-  // the Translate / Quotes actions appear immediately.
-  const selectWordAtPoint = useCallback(
-    (x: number, y: number) => {
-      const hit = wordRangeAtPoint(x, y);
-      if (!hit) return false;
-
-      const selection = window.getSelection();
-      if (!selection) return false;
-      selection.removeAllRanges();
-      selection.addRange(hit.range);
-      updateSelectionDraft({ text: hit.word, context: hit.sentence });
-      return true;
-    },
-    [updateSelectionDraft]
-  );
-
   // Load book + known dictionary words.
   useEffect(() => {
     let cancelled = false;
@@ -496,8 +479,10 @@ export function ReaderView({
               Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 36
             ) {
               lastTapRef.current = { time: 0, x: 0, y: 0 };
-              if (selectWordAtPoint(event.clientX, event.clientY)) {
+              const hit = wordRangeAtPoint(event.clientX, event.clientY);
+              if (hit) {
                 ignoreDblClickUntilRef.current = now + 500;
+                openPopup(hit.word, hit.sentence, hit.sentence);
               }
             } else {
               lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
@@ -585,9 +570,11 @@ export function ReaderView({
 
     const handleDoubleClick = (event: MouseEvent) => {
       if (Date.now() < ignoreDblClickUntilRef.current) return;
+      const hit = wordRangeAtPoint(event.clientX, event.clientY);
+      if (!hit) return;
       event.preventDefault();
       window.clearTimeout(selectionTimer);
-      selectWordAtPoint(event.clientX, event.clientY);
+      openPopup(hit.word, hit.sentence, hit.sentence);
     };
 
     const handleScroll = () => {
@@ -624,7 +611,7 @@ export function ReaderView({
       document.removeEventListener('pointerdown', handleDocumentPointerDown);
       document.removeEventListener('selectionchange', handleSelectionChange);
     };
-  }, [book?.id, captureSelection, selectWordAtPoint, updateSelectionDraft]);
+  }, [book?.id, captureSelection, openPopup, updateSelectionDraft]);
 
   const handleAddWord = async () => {
     if (!popupText) return;
