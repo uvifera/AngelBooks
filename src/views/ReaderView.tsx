@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addBookReadingTime,
   formatReadingTime,
@@ -13,7 +13,8 @@ import {
 } from '../data/db';
 import { lookupDictionary, translateText } from '../services/translation';
 import { speak } from '../services/tts';
-import type { Book, DictionaryWord, ReaderThemeId } from '../types';
+import type { Book, DictionaryWord, ReaderThemeId, TocEntry } from '../types';
+import { normalizeBookContent } from '../utils/bookContent';
 import { renderUnderlinedText } from '../utils/underline';
 import {
   figmaThemeOrder,
@@ -43,8 +44,18 @@ interface PopupData {
   added?: boolean;
 }
 
+interface SelectionDraft {
+  text: string;
+  context: string;
+}
+
 /** Long paragraphs/sentences are allowed; the popup scrolls internally. */
 const MAX_SELECTION = 1500;
+/** Quotes can span several sentences/paragraphs. */
+const MAX_QUOTE_SELECTION = 4000;
+const LONG_PRESS_MS = 480;
+const DOUBLE_TAP_MS = 320;
+const SELECTION_SETTLE_MS = 380;
 
 const TEXT_SIZE_PRESETS = [
   { id: 'small', label: 'Small', size: 17, previewSize: 16 },
@@ -66,14 +77,72 @@ export function ReaderView({
 
   const { themeId, theme, setThemeId, setFontSize, fontSize } = useTheme();
   const [showAppearance, setShowAppearance] = useState(false);
+  const [showToc, setShowToc] = useState(false);
+  const [activeTocIndex, setActiveTocIndex] = useState(0);
 
   const [popupText, setPopupText] = useState<string | null>(null);
   const [popupSentence, setPopupSentence] = useState<string>('');
+  const [popupQuoteText, setPopupQuoteText] = useState<string>('');
   const [popupData, setPopupData] = useState<PopupData>({ loading: false });
   const [quoteSaved, setQuoteSaved] = useState(false);
 
+  const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
+  const [selectionQuoteSaved, setSelectionQuoteSaved] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
-  const openedForSelection = useRef('');
+  const selectionBarRef = useRef<HTMLDivElement>(null);
+  const selectionDraftRef = useRef<SelectionDraft | null>(null);
+  const popupRequestRef = useRef(0);
+  const pointerDownRef = useRef(false);
+  const longPressRef = useRef({
+    timer: 0,
+    startX: 0,
+    startY: 0,
+    active: false,
+  });
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastTapRef = useRef({ time: 0, x: 0, y: 0 });
+  const ignoreDblClickUntilRef = useRef(0);
+
+  const content = useMemo(
+    () =>
+      book
+        ? normalizeBookContent(book)
+        : { blocks: [], toc: [], hasHeadings: false },
+    [book?.id, book?.blocks, book?.toc]
+  );
+
+  const activeTocEntry =
+    content.toc.length > 0
+      ? content.toc[Math.min(activeTocIndex, content.toc.length - 1)]
+      : undefined;
+  const fallbackChapterNum = Math.max(1, Math.ceil(currentPage / 5));
+  const chapterLabel = activeTocEntry?.title ?? `Chapter ${fallbackChapterNum}`;
+  const chapterOrdinal =
+    content.toc.length > 0
+      ? Math.min(activeTocIndex, content.toc.length - 1) + 1
+      : fallbackChapterNum;
+
+  const updateSelectionDraft = useCallback((next: SelectionDraft | null) => {
+    const previous = selectionDraftRef.current;
+    if (
+      (previous === null && next === null) ||
+      (previous && next && previous.text === next.text && previous.context === next.context)
+    ) {
+      return;
+    }
+    selectionDraftRef.current = next;
+    setSelectionDraft(next);
+    setSelectionQuoteSaved(false);
+  }, []);
+
+  const captureSelection = useCallback(() => {
+    const container = scrollRef.current;
+    if (!container) return null;
+    const next = getSelectionInfo(container);
+    updateSelectionDraft(next);
+    return next;
+  }, [updateSelectionDraft]);
 
   // Load book + known dictionary words.
   useEffect(() => {
@@ -90,6 +159,7 @@ export function ReaderView({
         setBook(nextBook);
         setScrollPercent(nextBook.progressPercentage);
         setCurrentPage(Math.max(1, nextBook.pageIndex || 1));
+        setActiveTocIndex(0);
         setKnownWords(Array.from(words));
       } catch {
         if (!cancelled) setError('Could not load this book.');
@@ -148,6 +218,44 @@ export function ReaderView({
     };
   }, [book?.id]);
 
+  // Track the chapter currently at the top of the viewport for the TOC/status bar.
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !book || content.toc.length === 0) return;
+
+    let frame = 0;
+    const updateActive = () => {
+      frame = 0;
+      const containerTop = container.getBoundingClientRect().top;
+      const atBottom =
+        container.scrollTop + container.clientHeight >= container.scrollHeight - 4;
+      let next = 0;
+      if (atBottom) {
+        next = content.toc.length - 1;
+      } else {
+        for (let i = 0; i < content.toc.length; i += 1) {
+          const element = container.querySelector<HTMLElement>(
+            `[data-block-index="${content.toc[i].blockIndex}"]`
+          );
+          if (!element) continue;
+          if (element.getBoundingClientRect().top - containerTop <= 96) next = i;
+          else break;
+        }
+      }
+      setActiveTocIndex((previous) => (previous === next ? previous : next));
+    };
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(updateActive);
+    };
+
+    container.addEventListener('scroll', onScroll, { passive: true });
+    updateActive();
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [book?.id, content.toc, fontSize]);
+
   // Track time spent reading this specific book (live in the header/footer).
   useEffect(() => {
     let last = Date.now();
@@ -189,92 +297,321 @@ export function ReaderView({
     };
   }, [bookId]);
 
-  const openPopup = useCallback(async (text: string, contextSentence?: string) => {
-    const clean = text.trim();
-    if (!clean || clean.length > MAX_SELECTION) return;
+  const openPopup = useCallback(
+    async (text: string, contextSentence?: string, quoteText?: string) => {
+      const clean = text.trim();
+      if (!clean || clean.length > MAX_SELECTION) return;
 
-    const cleanSentence = (contextSentence ?? clean).trim().slice(0, MAX_SELECTION);
-    setPopupText(clean);
-    setPopupSentence(cleanSentence);
-    setPopupData({ loading: true, added: false });
-    setQuoteSaved(false);
+      const cleanSentence = (contextSentence ?? clean).trim().slice(0, MAX_SELECTION);
+      const cleanQuote = (quoteText ?? cleanSentence).trim().slice(0, MAX_QUOTE_SELECTION);
+      const requestId = ++popupRequestRef.current;
 
-    const settings = loadSettings();
-    const translateOpts = {
-      deeplKey: settings.deeplKey || undefined,
-      yandexKey: settings.yandexKey || undefined,
-      yandexFolderId: settings.yandexFolderId || undefined,
-      proxyBase: settings.proxyBase || undefined,
+      window.getSelection()?.removeAllRanges();
+      updateSelectionDraft(null);
+
+      setPopupText(clean);
+      setPopupSentence(cleanSentence);
+      setPopupQuoteText(cleanQuote);
+      setPopupData({ loading: true, added: false });
+      setQuoteSaved(false);
+
+      const settings = loadSettings();
+      const translateOpts = {
+        deeplKey: settings.deeplKey || undefined,
+        yandexKey: settings.yandexKey || undefined,
+        yandexFolderId: settings.yandexFolderId || undefined,
+        proxyBase: settings.proxyBase || undefined,
+      };
+
+      try {
+        const needSentence = cleanSentence.length > clean.length + 3;
+
+        const [wordRes, sentenceRes] = await Promise.all([
+          translateText(clean, translateOpts),
+          needSentence
+            ? translateText(cleanSentence, translateOpts).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (requestId !== popupRequestRef.current) return;
+
+        setPopupData({
+          loading: false,
+          translation: wordRes.text,
+          sentenceTranslation: sentenceRes?.text,
+          ipa: wordRes.ipa,
+          definition: wordRes.definition,
+          provider: wordRes.provider,
+          added: false,
+        });
+      } catch (caught) {
+        // Translation failed entirely — still show IPA/definition if available.
+        const dictionary = await lookupDictionary(clean);
+        if (requestId !== popupRequestRef.current) return;
+        setPopupData({
+          loading: false,
+          error: (caught as Error).message,
+          ipa: dictionary.ipa,
+          definition: dictionary.definition,
+          added: false,
+        });
+      }
+    },
+    [updateSelectionDraft]
+  );
+
+  // Double-click / double-tap a word for translation. Long-press selects a
+  // passage for a quote (and offers translation) without auto-opening the sheet.
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+
+    let selectionTimer = 0;
+
+    const detachPointerListeners = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
     };
 
-    try {
-      const needSentence = cleanSentence.length > clean.length + 3;
+    const clearLongPressTimer = () => {
+      if (longPressRef.current.timer) {
+        window.clearTimeout(longPressRef.current.timer);
+        longPressRef.current.timer = 0;
+      }
+    };
 
-      const [wordRes, sentenceRes] = await Promise.all([
-        translateText(clean, translateOpts),
-        needSentence
-          ? translateText(cleanSentence, translateOpts).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-
-      setPopupData({
-        loading: false,
-        translation: wordRes.text,
-        sentenceTranslation: sentenceRes?.text,
-        ipa: wordRes.ipa,
-        definition: wordRes.definition,
-        provider: wordRes.provider,
-        added: false,
-      });
-    } catch (caught) {
-      // Translation failed entirely — still show IPA/definition if available.
-      const dictionary = await lookupDictionary(clean);
-      setPopupData({
-        loading: false,
-        error: (caught as Error).message,
-        ipa: dictionary.ipa,
-        definition: dictionary.definition,
-        added: false,
-      });
-    }
-  }, []);
-
-  // Native text selection (handles multi-word phrases like "set up").
-  useEffect(() => {
-    let timer = 0;
+    const scheduleSelectionCapture = (delay: number) => {
+      window.clearTimeout(selectionTimer);
+      selectionTimer = window.setTimeout(() => {
+        if (pointerDownRef.current || longPressRef.current.active) return;
+        captureSelection();
+      }, delay);
+    };
 
     const handleSelectionChange = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
+      const selection = window.getSelection();
+      const hasText =
+        !!selection &&
+        selection.rangeCount > 0 &&
+        !selection.isCollapsed &&
+        selection.toString().trim().length > 0;
+
+      if (!hasText) {
+        window.clearTimeout(selectionTimer);
+        updateSelectionDraft(null);
+        return;
+      }
+
+      if (pointerDownRef.current || longPressRef.current.active) return;
+      scheduleSelectionCapture(SELECTION_SETTLE_MS);
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') {
+        const start = touchStartRef.current;
+        if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) {
+          touchStartRef.current = null;
+        }
+        return;
+      }
+
+      if (!pointerDownRef.current) return;
+      const longPress = longPressRef.current;
+
+      if (!longPress.active) {
+        if (
+          longPress.timer &&
+          Math.hypot(event.clientX - longPress.startX, event.clientY - longPress.startY) > 8
+        ) {
+          clearLongPressTimer();
+        }
+        return;
+      }
+
+      const caret = caretAtPoint(event.clientX, event.clientY);
+      if (caret && container.contains(caret.node)) {
         const selection = window.getSelection();
-        if (!selection || selection.rangeCount === 0) return;
-
-        const text = selection.toString().trim();
-        const container = scrollRef.current;
-        if (!container || !text || text.length > MAX_SELECTION) return;
-        if (!selection.anchorNode || !container.contains(selection.anchorNode)) return;
-        if (text === openedForSelection.current) return;
-
-        openedForSelection.current = text;
-        const blockText = selection.anchorNode.textContent ?? text;
-        openPopup(text, extractSentence(blockText, text));
-      }, 220);
+        if (selection && selection.rangeCount > 0) {
+          try {
+            selection.extend(caret.node, caret.offset);
+          } catch {
+            // Ignore ranges that cross non-text nodes.
+          }
+        }
+      }
+      event.preventDefault();
     };
 
+    const handlePointerCancel = () => {
+      clearLongPressTimer();
+      longPressRef.current.active = false;
+      pointerDownRef.current = false;
+      touchStartRef.current = null;
+      detachPointerListeners();
+
+      const selection = window.getSelection();
+      if (
+        selection &&
+        selection.rangeCount > 0 &&
+        !selection.isCollapsed &&
+        selection.toString().trim().length > 0
+      ) {
+        scheduleSelectionCapture(260);
+      }
+    };
+
+    const handlePointerUp = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') {
+        const start = touchStartRef.current;
+        touchStartRef.current = null;
+        pointerDownRef.current = false;
+        detachPointerListeners();
+
+        if (start) {
+          const elapsed = Date.now() - start.time;
+          const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+          if (elapsed < 320 && distance < 12) {
+            const now = Date.now();
+            const lastTap = lastTapRef.current;
+            if (
+              now - lastTap.time < DOUBLE_TAP_MS &&
+              Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 30
+            ) {
+              lastTapRef.current = { time: 0, x: 0, y: 0 };
+              const hit = wordAtPoint(event.clientX, event.clientY);
+              if (hit) {
+                ignoreDblClickUntilRef.current = now + 500;
+                openPopup(hit.word, hit.sentence, hit.sentence);
+              }
+            } else {
+              lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
+            }
+          }
+        }
+
+        const selection = window.getSelection();
+        if (
+          selection &&
+          selection.rangeCount > 0 &&
+          !selection.isCollapsed &&
+          selection.toString().trim().length > 0
+        ) {
+          scheduleSelectionCapture(80);
+        }
+        return;
+      }
+
+      const wasLongPress = longPressRef.current.active;
+      clearLongPressTimer();
+      longPressRef.current.active = false;
+      pointerDownRef.current = false;
+      detachPointerListeners();
+
+      if (wasLongPress) {
+        scheduleSelectionCapture(0);
+        return;
+      }
+
+      const selection = window.getSelection();
+      if (
+        selection &&
+        selection.rangeCount > 0 &&
+        !selection.isCollapsed &&
+        selection.toString().trim().length > 0
+      ) {
+        scheduleSelectionCapture(150);
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!event.isPrimary) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      const target = event.target as Node | null;
+      if (!target || !container.contains(target)) return;
+
+      window.clearTimeout(selectionTimer);
+      pointerDownRef.current = true;
+      detachPointerListeners();
+
+      if (event.pointerType === 'touch') {
+        touchStartRef.current = { x: event.clientX, y: event.clientY, time: Date.now() };
+        window.addEventListener('pointermove', handlePointerMove, { passive: true });
+        window.addEventListener('pointerup', handlePointerUp);
+        window.addEventListener('pointercancel', handlePointerCancel);
+        return;
+      }
+
+      longPressRef.current = {
+        timer: window.setTimeout(() => {
+          longPressRef.current.timer = 0;
+          if (!pointerDownRef.current) return;
+          const hit = wordRangeAtPoint(
+            longPressRef.current.startX,
+            longPressRef.current.startY
+          );
+          if (!hit) return;
+          const selection = window.getSelection();
+          if (!selection) return;
+          selection.removeAllRanges();
+          selection.addRange(hit.range);
+          longPressRef.current.active = true;
+          ignoreDblClickUntilRef.current = Date.now() + 600;
+        }, LONG_PRESS_MS),
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false,
+      };
+
+      window.addEventListener('pointermove', handlePointerMove, { passive: false });
+      window.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('pointercancel', handlePointerCancel);
+    };
+
+    const handleDoubleClick = (event: MouseEvent) => {
+      if (Date.now() < ignoreDblClickUntilRef.current) return;
+      const hit = wordAtPoint(event.clientX, event.clientY);
+      if (!hit) return;
+      event.preventDefault();
+      window.clearTimeout(selectionTimer);
+      openPopup(hit.word, hit.sentence, hit.sentence);
+    };
+
+    const handleScroll = () => {
+      clearLongPressTimer();
+      longPressRef.current.active = false;
+      pointerDownRef.current = false;
+      touchStartRef.current = null;
+      detachPointerListeners();
+    };
+
+    const handleDocumentPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (container.contains(target)) return;
+      if (selectionBarRef.current?.contains(target)) return;
+      const selection = window.getSelection();
+      if (selection && selection.rangeCount > 0) selection.removeAllRanges();
+      updateSelectionDraft(null);
+    };
+
+    container.addEventListener('pointerdown', handlePointerDown);
+    container.addEventListener('dblclick', handleDoubleClick);
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    document.addEventListener('pointerdown', handleDocumentPointerDown);
     document.addEventListener('selectionchange', handleSelectionChange);
+
     return () => {
+      window.clearTimeout(selectionTimer);
+      clearLongPressTimer();
+      detachPointerListeners();
+      container.removeEventListener('pointerdown', handlePointerDown);
+      container.removeEventListener('dblclick', handleDoubleClick);
+      container.removeEventListener('scroll', handleScroll);
+      document.removeEventListener('pointerdown', handleDocumentPointerDown);
       document.removeEventListener('selectionchange', handleSelectionChange);
-      window.clearTimeout(timer);
     };
-  }, [openPopup]);
-
-  const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
-    const selection = window.getSelection();
-    if (selection && selection.toString().trim().length > 0) return;
-
-    const hit = wordAtPoint(event.clientX, event.clientY);
-    if (hit) openPopup(hit.word, hit.sentence);
-  };
+  }, [book?.id, captureSelection, openPopup, updateSelectionDraft]);
 
   const handleAddWord = async () => {
     if (!popupText) return;
@@ -307,24 +644,66 @@ export function ReaderView({
   };
 
   const handleAddQuote = async () => {
-    if (!popupText || !book) return;
-    const chapterNum = Math.max(1, Math.ceil(currentPage / 5));
+    if (!popupText || !book || quoteSaved) return;
     await saveQuote({
       id: uid(),
-      text: popupSentence.trim() || popupText.trim(),
+      text: (popupQuoteText || popupText).trim(),
       bookTitle: book.title,
-      chapter: `Chapter ${chapterNum}`,
+      chapter: chapterLabel,
       page: currentPage,
       createdAt: Date.now(),
     });
     setQuoteSaved(true);
   };
 
-  const closePopup = () => {
-    setPopupText(null);
-    setQuoteSaved(false);
-    openedForSelection.current = '';
+  const handleTranslateSelection = () => {
+    const draft = selectionDraftRef.current;
+    if (!draft || draft.text.length > MAX_SELECTION) return;
+    openPopup(draft.text, draft.context, draft.text);
+  };
+
+  const handleSaveSelectionQuote = async () => {
+    const draft = selectionDraftRef.current;
+    if (!draft || !book || selectionQuoteSaved) return;
+    await saveQuote({
+      id: uid(),
+      text: draft.text,
+      bookTitle: book.title,
+      chapter: chapterLabel,
+      page: currentPage,
+      createdAt: Date.now(),
+    });
+    if (selectionDraftRef.current?.text === draft.text) {
+      setSelectionQuoteSaved(true);
+    }
+  };
+
+  const jumpToChapter = (entry: TocEntry, index: number) => {
+    setShowToc(false);
+    setActiveTocIndex(index);
     window.getSelection()?.removeAllRanges();
+    updateSelectionDraft(null);
+
+    const container = scrollRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(
+      `[data-block-index="${entry.blockIndex}"]`
+    );
+    if (!target) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const top = container.scrollTop + (targetRect.top - containerRect.top) - 12;
+    container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+  };
+
+  const closePopup = () => {
+    popupRequestRef.current += 1;
+    setPopupText(null);
+    setPopupQuoteText('');
+    setQuoteSaved(false);
+    window.getSelection()?.removeAllRanges();
+    updateSelectionDraft(null);
   };
 
   if (error) {
@@ -351,8 +730,15 @@ export function ReaderView({
   }
 
   const percentDisplay = Math.round(scrollPercent * 100);
-  const chapterNum = Math.max(1, Math.ceil(currentPage / 5));
   const readingTime = formatReadingTime(book.readingSeconds);
+  const popupIsSingleWord = popupText ? !/\s/.test(popupText.trim()) : true;
+  const renderReaderText = (text: string) =>
+    renderUnderlinedText(text, knownWords, {
+      accent: theme.accent,
+      onWordClick: (word, sentence) => {
+        openPopup(word, sentence, sentence);
+      },
+    });
 
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-canvas text-ink transition-colors">
@@ -389,14 +775,43 @@ export function ReaderView({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowAppearance((prev) => !prev)}
-            aria-label="Reading appearance settings"
-            className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-[14px] bg-tinted text-accent transition active:scale-95"
-          >
-            <span className="font-display text-[17px] text-accent">Aa</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-[6px]">
+            <button
+              type="button"
+              onClick={() => {
+                setShowAppearance(false);
+                setShowToc(true);
+              }}
+              aria-label="Table of contents"
+              className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-[14px] bg-tinted text-accent transition active:scale-95"
+            >
+              <svg
+                width="19"
+                height="19"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+              >
+                <path d="M8 6h12M8 12h12M8 18h12" />
+                <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+                <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+                <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowToc(false);
+                setShowAppearance((prev) => !prev);
+              }}
+              aria-label="Reading appearance settings"
+              className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-[14px] bg-tinted text-accent transition active:scale-95"
+            >
+              <span className="font-display text-[17px] text-accent">Aa</span>
+            </button>
+          </div>
         </div>
         <div className="h-px w-full bg-line" />
       </header>
@@ -404,46 +819,90 @@ export function ReaderView({
       {/* Scrollable book text */}
       <div
         ref={scrollRef}
-        onClick={handleSurfaceClick}
-        className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-[12px]"
+        className="reader-surface no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-[12px]"
       >
-        {/* Chapter heading matching Figma */}
-        <div className="mb-6 flex flex-col items-start gap-[4px]">
-          <span className="text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-accent">
-            {book.title.toUpperCase()}&nbsp;&nbsp;/&nbsp;&nbsp;
-            {String(chapterNum).padStart(2, '0')}
-          </span>
-          <h2 className="font-display text-[32px] font-normal leading-[42px] text-ink sm:text-[38px] sm:leading-[50px]">
-            Chapter {chapterNum}
-          </h2>
-        </div>
+        {/* Fallback chapter heading for books without structured headings */}
+        {!content.hasHeadings && (
+          <div className="mb-6 flex flex-col items-start gap-[4px]">
+            <span className="text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-accent">
+              {book.title.toUpperCase()}&nbsp;&nbsp;/&nbsp;&nbsp;
+              {String(chapterOrdinal).padStart(2, '0')}
+            </span>
+            <h2 className="font-display text-[32px] font-normal leading-[42px] text-ink sm:text-[38px] sm:leading-[50px]">
+              {chapterLabel}
+            </h2>
+          </div>
+        )}
 
         <div className="flex flex-col gap-[22px]">
-          {book.blocks.map((block, index) =>
-            block.type === 'image' ? (
-              <img
-                key={index}
-                src={block.image}
-                alt=""
-                className="my-2 w-full rounded-2xl object-contain"
-                loading="lazy"
-              />
-            ) : (
+          {content.blocks.map((block, index) => {
+            if (block.type === 'image') {
+              return (
+                <img
+                  key={index}
+                  data-block-index={index}
+                  src={block.image}
+                  alt=""
+                  className="my-2 w-full rounded-2xl object-contain"
+                  loading="lazy"
+                />
+              );
+            }
+
+            if (block.type === 'heading') {
+              const level = Math.min(Math.max(block.level ?? 1, 1), 4);
+              const headingText = renderReaderText(block.text ?? '');
+
+              if (level === 1) {
+                return (
+                  <h2
+                    key={index}
+                    data-block-index={index}
+                    className="mt-2 border-b border-line pb-3 font-display text-[27px] font-semibold leading-[1.25] text-ink sm:text-[31px]"
+                  >
+                    <span
+                      className="mb-2 block h-[3px] w-8 rounded-full bg-accent"
+                      aria-hidden="true"
+                    />
+                    {headingText}
+                  </h2>
+                );
+              }
+
+              if (level === 2) {
+                return (
+                  <h3
+                    key={index}
+                    data-block-index={index}
+                    className="mt-1 font-display text-[22px] font-semibold leading-[1.3] text-ink"
+                  >
+                    {headingText}
+                  </h3>
+                );
+              }
+
+              return (
+                <h4
+                  key={index}
+                  data-block-index={index}
+                  className="mt-1 font-sans text-[13px] font-bold uppercase leading-[1.4] tracking-[0.10em] text-accent"
+                >
+                  {headingText}
+                </h4>
+              );
+            }
+
+            return (
               <p
                 key={index}
+                data-block-index={index}
                 className="font-display font-normal leading-[1.6] text-ink"
                 style={{ fontSize: `${fontSize}px` }}
               >
-                {renderUnderlinedText(block.text ?? '', knownWords, {
-                  accent: theme.accent,
-                  onWordClick: (word, sentence) => {
-                    openedForSelection.current = word;
-                    openPopup(word, sentence);
-                  },
-                })}
+                {renderReaderText(block.text ?? '')}
               </p>
-            )
-          )}
+            );
+          })}
         </div>
       </div>
 
@@ -451,13 +910,107 @@ export function ReaderView({
       <div className="z-20 shrink-0 bg-canvas/95 px-5 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 backdrop-blur-md">
         <div className="h-px w-full bg-line" />
         <div className="mt-[7px] flex items-center justify-between gap-2 text-[11px] font-semibold leading-[16px] text-dim">
-          <span className="truncate">Chapter {chapterNum}</span>
+          <span className="truncate">{chapterLabel}</span>
           <span className="truncate text-accent">{readingTime} read</span>
           <span className="shrink-0">
             {currentPage} · {percentDisplay}%
           </span>
         </div>
       </div>
+
+      {/* Selection actions: long-press a passage, then translate or quote it */}
+      {selectionDraft && !popupText && !showAppearance && !showToc && (
+        <div
+          ref={selectionBarRef}
+          className="pointer-events-none absolute inset-x-0 z-30 flex justify-center px-4"
+          style={{ bottom: 'calc(112px + env(safe-area-inset-bottom))' }}
+        >
+          <div className="pointer-events-auto flex w-full max-w-[400px] items-center gap-2 rounded-[18px] bg-sheet p-2 shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong">
+            <button
+              type="button"
+              disabled={selectionDraft.text.length > MAX_SELECTION}
+              onPointerDown={(event) => {
+                if (event.pointerType === 'mouse' && event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                handleTranslateSelection();
+              }}
+              onClick={(event) => {
+                if (event.detail === 0) handleTranslateSelection();
+              }}
+              className="flex h-[42px] min-w-0 flex-1 items-center justify-center gap-[6px] rounded-[12px] bg-action px-2 text-[13px] font-bold leading-[18px] text-action-ink transition active:scale-[0.99] disabled:opacity-50"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="shrink-0"
+              >
+                <path d="M4 5h9M8.5 3v2M6 5c.5 4 3 7 6.5 8.5" />
+                <path d="M11.5 5c-.8 3.6-3 6.7-6 8.5" />
+                <path d="M13 20l3.5-9 3.5 9M14.5 17h4" />
+              </svg>
+              <span className="truncate">Translate</span>
+            </button>
+            <button
+              type="button"
+              disabled={selectionQuoteSaved}
+              onPointerDown={(event) => {
+                if (event.pointerType === 'mouse' && event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                handleSaveSelectionQuote();
+              }}
+              onClick={(event) => {
+                if (event.detail === 0) handleSaveSelectionQuote();
+              }}
+              className="flex h-[42px] min-w-0 flex-1 items-center justify-center gap-[6px] rounded-[12px] bg-tinted px-2 text-[13px] font-bold leading-[18px] text-accent outline outline-1 -outline-offset-1 outline-line-strong transition active:scale-[0.99] disabled:cursor-default"
+            >
+              {selectionQuoteSaved ? (
+                <>
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="shrink-0"
+                  >
+                    <path d="M20 6 9 17l-5-5" />
+                  </svg>
+                  <span className="truncate">Saved</span>
+                </>
+              ) : (
+                <>
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="shrink-0"
+                  >
+                    <path d="M9 7H5v6h4v4H5" />
+                    <path d="M19 7h-4v6h4v4h-4" />
+                  </svg>
+                  <span className="truncate">Quotes</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Persistent TabBar just like the Figma Reader screen */}
       <TabBar
@@ -482,7 +1035,7 @@ export function ReaderView({
             <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-[18px]">
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="truncate text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-accent">
-                  WORD TRANSLATION
+                  {popupIsSingleWord ? 'WORD TRANSLATION' : 'TEXT TRANSLATION'}
                 </span>
                 <div className="flex shrink-0 items-center gap-[6px]">
                   <button
@@ -528,10 +1081,16 @@ export function ReaderView({
               </div>
 
               <div className="mt-2 flex flex-wrap items-baseline gap-x-[12px] gap-y-1">
-                <span className="max-w-full break-words font-display text-[27px] font-normal leading-[34px] text-ink">
+                <span
+                  className={`max-w-full break-words font-display font-normal text-ink ${
+                    popupIsSingleWord
+                      ? 'text-[27px] leading-[34px]'
+                      : 'text-[20px] leading-[28px]'
+                  }`}
+                >
                   {popupText}
                 </span>
-                {popupData.ipa && (
+                {popupData.ipa && popupIsSingleWord && (
                   <span className="text-[14px] font-normal leading-[20px] text-dim">
                     /{popupData.ipa.replace(/^\/+|\/+$/g, '')}/
                   </span>
@@ -549,19 +1108,23 @@ export function ReaderView({
                     {popupData.translation ?? popupData.error ?? 'No translation available.'}
                   </p>
 
-                  <div className="my-3 h-px w-full bg-line" />
+                  {(popupIsSingleWord || popupData.sentenceTranslation) && (
+                    <>
+                      <div className="my-3 h-px w-full bg-line" />
 
-                  <div className="flex w-full flex-col items-start gap-[4px]">
-                    <span className="text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-dim">
-                      FULL SENTENCE
-                    </span>
-                    <p className="max-h-[30dvh] w-full overflow-y-auto break-words text-[14px] font-normal leading-[21px] text-ink">
-                      {popupData.sentenceTranslation ??
-                        popupData.definition ??
-                        popupData.translation ??
-                        popupSentence}
-                    </p>
-                  </div>
+                      <div className="flex w-full flex-col items-start gap-[4px]">
+                        <span className="text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-dim">
+                          FULL SENTENCE
+                        </span>
+                        <p className="max-h-[30dvh] w-full overflow-y-auto break-words text-[14px] font-normal leading-[21px] text-ink">
+                          {popupData.sentenceTranslation ??
+                            popupData.definition ??
+                            popupData.translation ??
+                            popupSentence}
+                        </p>
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -651,6 +1214,93 @@ export function ReaderView({
                   </>
                 )}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TABLE OF CONTENTS sheet */}
+      {showToc && (
+        <div
+          className="absolute inset-0 z-50 flex flex-col justify-end bg-black/45 px-3 pt-[calc(env(safe-area-inset-top)+64px)] backdrop-blur-[2px]"
+          style={{ paddingBottom: 'calc(70px + env(safe-area-inset-bottom))' }}
+          onClick={() => setShowToc(false)}
+        >
+          <div
+            className="mx-auto flex max-h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[23px] bg-sheet shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex w-full shrink-0 items-center justify-between gap-2 p-[18px] pb-3">
+              <div className="flex flex-col items-start gap-[2px]">
+                <span className="text-[10px] font-bold uppercase leading-[14px] tracking-[1.30px] text-accent">
+                  TABLE OF CONTENTS
+                </span>
+                <h3 className="font-display text-[28px] font-normal leading-[35px] text-ink">
+                  Contents
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowToc(false)}
+                aria-label="Close table of contents"
+                className="flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-[12px] bg-tinted text-accent transition active:scale-95"
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                >
+                  <path d="M6 6l12 12M18 6 6 18" />
+                </svg>
+              </button>
+            </div>
+
+            <div className="mx-[18px] h-px shrink-0 bg-line" />
+
+            <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-[10px]">
+              {content.toc.length === 0 ? (
+                <p className="px-2 py-6 text-center text-[13px] text-dim">
+                  No chapters found in this book.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-[2px]">
+                  {content.toc.map((entry, index) => {
+                    const isActive = index === Math.min(activeTocIndex, content.toc.length - 1);
+                    return (
+                      <button
+                        key={`${entry.blockIndex}-${index}`}
+                        type="button"
+                        onClick={() => jumpToChapter(entry, index)}
+                        className={`flex w-full items-start gap-[10px] rounded-[12px] py-[10px] pr-3 text-left transition ${
+                          isActive ? 'bg-tinted' : 'hover:bg-tinted/50'
+                        }`}
+                        style={{
+                          paddingLeft: `${12 + Math.max(0, (entry.level ?? 1) - 1) * 14}px`,
+                        }}
+                      >
+                        <span
+                          className={`mt-[2px] shrink-0 text-[10px] font-bold leading-[16px] tabular-nums ${
+                            isActive ? 'text-accent' : 'text-dim'
+                          }`}
+                        >
+                          {String(index + 1).padStart(2, '0')}
+                        </span>
+                        <span
+                          className={`min-w-0 flex-1 break-words text-[14px] leading-[20px] ${
+                            isActive ? 'font-bold text-accent' : 'font-medium text-ink'
+                          }`}
+                        >
+                          {entry.title}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -867,46 +1517,97 @@ function extractSentence(fullText: string, word: string): string {
   return sentences.find((s) => s.toLowerCase().includes(lower)) ?? fullText.slice(0, 400);
 }
 
-function wordAtPoint(x: number, y: number): { word: string; sentence: string } | null {
+function elementForNode(node: Node | null): HTMLElement | null {
+  if (!node) return null;
+  if (node instanceof HTMLElement) return node;
+  return node.parentElement;
+}
+
+function blockTextForNode(node: Node): string {
+  const element = elementForNode(node);
+  const block = element?.closest('p');
+  return block?.textContent ?? element?.textContent ?? node.textContent ?? '';
+}
+
+function caretAtPoint(x: number, y: number): { node: Node; offset: number } | null {
   const doc = document as Document & {
     caretRangeFromPoint?: (px: number, py: number) => Range | null;
     caretPositionFromPoint?: (px: number, py: number) => { offsetNode: Node; offset: number } | null;
   };
 
-  let node: Node | null = null;
-  let offset = 0;
-
   if (doc.caretRangeFromPoint) {
     const range = doc.caretRangeFromPoint(x, y);
-    if (range) {
-      node = range.startContainer;
-      offset = range.startOffset;
-    }
+    if (range) return { node: range.startContainer, offset: range.startOffset };
   } else if (doc.caretPositionFromPoint) {
     const position = doc.caretPositionFromPoint(x, y);
-    if (position) {
-      node = position.offsetNode;
-      offset = position.offset;
-    }
+    if (position) return { node: position.offsetNode, offset: position.offset };
   }
+  return null;
+}
 
-  if (!node || node.nodeType !== Node.TEXT_NODE) return null;
+function wordRangeAtPoint(
+  x: number,
+  y: number
+): { word: string; sentence: string; range: Range } | null {
+  const caret = caretAtPoint(x, y);
+  if (!caret || caret.node.nodeType !== Node.TEXT_NODE) return null;
+
+  const node = caret.node as Text;
   const text = node.textContent ?? '';
   if (!text) return null;
 
   const isWordChar = (character: string) => /[A-Za-z'’-]/.test(character);
-  let start = Math.min(offset, text.length);
-  let end = Math.min(offset, text.length);
+  let start = Math.min(caret.offset, text.length);
+  let end = Math.min(caret.offset, text.length);
 
   while (start > 0 && isWordChar(text[start - 1])) start -= 1;
   while (end < text.length && isWordChar(text[end])) end += 1;
+  while (start < end && /['’-]/.test(text[start])) start += 1;
+  while (end > start && /['’-]/.test(text[end - 1])) end -= 1;
 
-  const word = text.slice(start, end).replace(/^['’-]+|['’-]+$/g, '');
+  const word = text.slice(start, end);
   if (word.length < 2) return null;
 
-  const parentText = node.parentElement?.textContent ?? text;
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+
   return {
     word,
-    sentence: extractSentence(parentText, word),
+    sentence: extractSentence(blockTextForNode(node), word),
+    range,
   };
+}
+
+function wordAtPoint(x: number, y: number): { word: string; sentence: string } | null {
+  const hit = wordRangeAtPoint(x, y);
+  return hit ? { word: hit.word, sentence: hit.sentence } : null;
+}
+
+function extractSelectionContext(range: Range, selectedText: string): string {
+  const startBlock = elementForNode(range.startContainer)?.closest('p') ?? null;
+  const endBlock = elementForNode(range.endContainer)?.closest('p') ?? null;
+  const multipleSentences = /[.!?…](?:["'”’)\]]*)\s+\S/.test(selectedText);
+
+  if (startBlock && startBlock === endBlock && !multipleSentences) {
+    const blockText = startBlock.textContent ?? '';
+    const sentence = extractSentence(blockText, selectedText);
+    if (sentence.toLowerCase().includes(selectedText.toLowerCase())) return sentence;
+  }
+
+  return selectedText;
+}
+
+function getSelectionInfo(container: HTMLElement): SelectionDraft | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+
+  const range = selection.getRangeAt(0);
+  if (!container.contains(range.commonAncestorContainer)) return null;
+
+  const raw = selection.toString().replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+
+  const text = raw.slice(0, MAX_QUOTE_SELECTION).trim();
+  return { text, context: extractSelectionContext(range, text) };
 }

@@ -1,10 +1,20 @@
 export type BookFormat = 'epub' | 'txt';
 
 export interface BookBlock {
-  type: 'text' | 'image';
+  type: 'text' | 'image' | 'heading';
   text?: string;
+  /** Heading level (1 = main chapter title) when type === 'heading'. */
+  level?: number;
   /** Base64 data URL for images extracted from the EPUB. */
   image?: string;
+}
+
+export interface TocEntry {
+  title: string;
+  /** Zero-based index into Book.blocks where the section starts. */
+  blockIndex: number;
+  /** Nesting level (1 = top-level chapter). */
+  level?: number;
 }
 
 export interface Book {
@@ -13,6 +23,7 @@ export interface Book {
   author?: string;
   format: BookFormat;
   blocks: BookBlock[];
+  toc?: TocEntry[];
   cover?: string;
   /** Virtual page index derived from scroll position. */
   pageIndex: number;

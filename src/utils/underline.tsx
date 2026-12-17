@@ -55,10 +55,6 @@ export function renderUnderlinedText(
                 options.className ??
                 'inline-flex cursor-pointer items-center justify-center rounded-[5px] bg-selected px-1 text-accent underline decoration-accent decoration-1 underline-offset-4 transition-opacity hover:opacity-90'
               }
-              onClick={(event) => {
-                event.stopPropagation();
-                options.onWordClick?.(part, extractSentenceContaining(text, part));
-              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();

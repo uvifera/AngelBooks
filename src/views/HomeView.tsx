@@ -59,6 +59,7 @@ export function HomeView({ onOpenBook, onOpenSettings }: HomeViewProps) {
           title: file.name.replace(/\.[^.]+$/, ''),
           format: parsed.format,
           blocks: parsed.blocks,
+          toc: parsed.toc,
           cover: parsed.cover,
           pageIndex: 0,
           progressPercentage: 0,
