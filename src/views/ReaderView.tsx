@@ -102,6 +102,7 @@ export function ReaderView({
   });
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const lastTapRef = useRef({ time: 0, x: 0, y: 0 });
+  const lastClickRef = useRef({ time: 0, x: 0, y: 0 });
   const ignoreDblClickUntilRef = useRef(0);
 
   const content = useMemo(
@@ -503,6 +504,8 @@ export function ReaderView({
       }
 
       const wasLongPress = longPressRef.current.active;
+      const start = longPressRef.current;
+      const moved = Math.hypot(event.clientX - start.startX, event.clientY - start.startY);
       clearLongPressTimer();
       longPressRef.current.active = false;
       pointerDownRef.current = false;
@@ -514,13 +517,16 @@ export function ReaderView({
       }
 
       const selection = window.getSelection();
-      if (
-        selection &&
+      const hasSelection =
+        !!selection &&
         selection.rangeCount > 0 &&
         !selection.isCollapsed &&
-        selection.toString().trim().length > 0
-      ) {
+        selection.toString().trim().length > 0;
+
+      if (hasSelection) {
         scheduleSelectionCapture(150);
+      } else if (moved < 8) {
+        lastClickRef.current = { time: Date.now(), x: event.clientX, y: event.clientY };
       }
     };
 
@@ -529,6 +535,42 @@ export function ReaderView({
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       const target = event.target as Node | null;
       if (!target || !container.contains(target)) return;
+
+      const now = Date.now();
+
+      // Open word translation on the second tap/click press, without waiting
+      // for the finger/button to be released again.
+      if (event.pointerType === 'touch') {
+        const last = lastTapRef.current;
+        if (
+          now - last.time < DOUBLE_TAP_MS &&
+          Math.hypot(event.clientX - last.x, event.clientY - last.y) < 36
+        ) {
+          const hit = wordRangeAtPoint(event.clientX, event.clientY);
+          if (hit) {
+            event.preventDefault();
+            lastTapRef.current = { time: 0, x: 0, y: 0 };
+            ignoreDblClickUntilRef.current = now + 500;
+            openPopup(hit.word, hit.sentence, hit.sentence);
+            return;
+          }
+        }
+      } else {
+        const last = lastClickRef.current;
+        if (
+          now - last.time < DOUBLE_TAP_MS &&
+          Math.hypot(event.clientX - last.x, event.clientY - last.y) < 12
+        ) {
+          const hit = wordRangeAtPoint(event.clientX, event.clientY);
+          if (hit) {
+            event.preventDefault();
+            lastClickRef.current = { time: 0, x: 0, y: 0 };
+            ignoreDblClickUntilRef.current = now + 500;
+            openPopup(hit.word, hit.sentence, hit.sentence);
+            return;
+          }
+        }
+      }
 
       window.clearTimeout(selectionTimer);
       pointerDownRef.current = true;
