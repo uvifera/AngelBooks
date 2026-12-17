@@ -93,6 +93,7 @@ export function ReaderView({
   const selectionBarRef = useRef<HTMLDivElement>(null);
   const selectionDraftRef = useRef<SelectionDraft | null>(null);
   const popupRequestRef = useRef(0);
+  const popupOpenedAtRef = useRef(0);
   const pointerDownRef = useRef(false);
   const longPressRef = useRef({
     timer: 0,
@@ -305,10 +306,16 @@ export function ReaderView({
 
       const cleanSentence = (contextSentence ?? clean).trim().slice(0, MAX_SELECTION);
       const cleanQuote = (quoteText ?? cleanSentence).trim().slice(0, MAX_QUOTE_SELECTION);
+      popupOpenedAtRef.current = Date.now();
       const requestId = ++popupRequestRef.current;
 
-      window.getSelection()?.removeAllRanges();
+      // Clear any native word selection (iOS may apply its own double-tap
+      // selection a moment after the press, which looks like the sheet flickers).
+      const clearSelection = () => window.getSelection()?.removeAllRanges();
+      clearSelection();
       updateSelectionDraft(null);
+      requestAnimationFrame(clearSelection);
+      window.setTimeout(clearSelection, 180);
 
       setPopupText(clean);
       setPopupSentence(cleanSentence);
@@ -409,16 +416,24 @@ export function ReaderView({
     };
 
     const handlePointerMove = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') {
+      if (event.pointerType !== 'mouse') {
         const start = touchStartRef.current;
         if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) {
+          // A drag/scroll — this press must not count as a tap for double-tap detection.
           touchStartRef.current = null;
+          lastTapRef.current = { time: 0, x: 0, y: 0 };
         }
         return;
       }
 
       if (!pointerDownRef.current) return;
       const longPress = longPressRef.current;
+
+      if (
+        Math.hypot(event.clientX - longPress.startX, event.clientY - longPress.startY) > 8
+      ) {
+        lastClickRef.current = { time: 0, x: 0, y: 0 };
+      }
 
       if (!longPress.active) {
         if (
@@ -463,31 +478,23 @@ export function ReaderView({
     };
 
     const handlePointerUp = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') {
+      const now = Date.now();
+
+      if (event.pointerType !== 'mouse') {
         const start = touchStartRef.current;
         touchStartRef.current = null;
         pointerDownRef.current = false;
         detachPointerListeners();
 
+        // Refresh the tap timestamp on release: the double-tap window is then
+        // measured from the end of the first tap, exactly like a native double
+        // tap. If iOS cancels pointerup, the press timestamp recorded in
+        // pointerdown is still used as a fallback.
         if (start) {
-          const elapsed = Date.now() - start.time;
+          const elapsed = now - start.time;
           const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
           if (elapsed < 320 && distance < 12) {
-            const now = Date.now();
-            const lastTap = lastTapRef.current;
-            if (
-              now - lastTap.time < DOUBLE_TAP_MS &&
-              Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 36
-            ) {
-              lastTapRef.current = { time: 0, x: 0, y: 0 };
-              const hit = wordRangeAtPoint(event.clientX, event.clientY);
-              if (hit) {
-                ignoreDblClickUntilRef.current = now + 500;
-                openPopup(hit.word, hit.sentence, hit.sentence);
-              }
-            } else {
-              lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
-            }
+            lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
           }
         }
 
@@ -505,7 +512,6 @@ export function ReaderView({
 
       const wasLongPress = longPressRef.current.active;
       const start = longPressRef.current;
-      const moved = Math.hypot(event.clientX - start.startX, event.clientY - start.startY);
       clearLongPressTimer();
       longPressRef.current.active = false;
       pointerDownRef.current = false;
@@ -514,6 +520,10 @@ export function ReaderView({
       if (wasLongPress) {
         scheduleSelectionCapture(0);
         return;
+      }
+
+      if (Math.hypot(event.clientX - start.startX, event.clientY - start.startY) < 8) {
+        lastClickRef.current = { time: now, x: event.clientX, y: event.clientY };
       }
 
       const selection = window.getSelection();
@@ -525,8 +535,6 @@ export function ReaderView({
 
       if (hasSelection) {
         scheduleSelectionCapture(150);
-      } else if (moved < 8) {
-        lastClickRef.current = { time: Date.now(), x: event.clientX, y: event.clientY };
       }
     };
 
@@ -537,47 +545,44 @@ export function ReaderView({
       if (!target || !container.contains(target)) return;
 
       const now = Date.now();
+      const isMouse = event.pointerType === 'mouse';
+      const last = isMouse ? lastClickRef.current : lastTapRef.current;
+      const maxDistance = isMouse ? 12 : 36;
 
-      // Open word translation on the second tap/click press, without waiting
+      // Open the translation sheet on the second press itself, without waiting
       // for the finger/button to be released again.
-      if (event.pointerType === 'touch') {
-        const last = lastTapRef.current;
-        if (
-          now - last.time < DOUBLE_TAP_MS &&
-          Math.hypot(event.clientX - last.x, event.clientY - last.y) < 36
-        ) {
-          const hit = wordRangeAtPoint(event.clientX, event.clientY);
-          if (hit) {
-            event.preventDefault();
-            lastTapRef.current = { time: 0, x: 0, y: 0 };
-            ignoreDblClickUntilRef.current = now + 500;
-            openPopup(hit.word, hit.sentence, hit.sentence);
-            return;
-          }
+      if (
+        last.time > 0 &&
+        now - last.time < DOUBLE_TAP_MS &&
+        Math.hypot(event.clientX - last.x, event.clientY - last.y) < maxDistance
+      ) {
+        const hit = wordRangeAtPoint(event.clientX, event.clientY);
+        if (hit && container.contains(hit.range.startContainer)) {
+          event.preventDefault();
+          window.clearTimeout(selectionTimer);
+          if (isMouse) lastClickRef.current = { time: 0, x: 0, y: 0 };
+          else lastTapRef.current = { time: 0, x: 0, y: 0 };
+          ignoreDblClickUntilRef.current = now + 600;
+          openPopup(hit.word, hit.sentence, hit.sentence);
+          return;
         }
+      }
+
+      // Remember this press right away so the next press can be recognised as a
+      // double tap even when the browser cancels pointerup (iOS does this when
+      // its own text-selection gesture takes over).
+      if (isMouse) {
+        lastClickRef.current = { time: now, x: event.clientX, y: event.clientY };
       } else {
-        const last = lastClickRef.current;
-        if (
-          now - last.time < DOUBLE_TAP_MS &&
-          Math.hypot(event.clientX - last.x, event.clientY - last.y) < 12
-        ) {
-          const hit = wordRangeAtPoint(event.clientX, event.clientY);
-          if (hit) {
-            event.preventDefault();
-            lastClickRef.current = { time: 0, x: 0, y: 0 };
-            ignoreDblClickUntilRef.current = now + 500;
-            openPopup(hit.word, hit.sentence, hit.sentence);
-            return;
-          }
-        }
+        lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
       }
 
       window.clearTimeout(selectionTimer);
       pointerDownRef.current = true;
       detachPointerListeners();
 
-      if (event.pointerType === 'touch') {
-        touchStartRef.current = { x: event.clientX, y: event.clientY, time: Date.now() };
+      if (!isMouse) {
+        touchStartRef.current = { x: event.clientX, y: event.clientY, time: now };
         window.addEventListener('pointermove', handlePointerMove, { passive: true });
         window.addEventListener('pointerup', handlePointerUp);
         window.addEventListener('pointercancel', handlePointerCancel);
@@ -592,13 +597,14 @@ export function ReaderView({
             longPressRef.current.startX,
             longPressRef.current.startY
           );
-          if (!hit) return;
+          if (!hit || !container.contains(hit.range.startContainer)) return;
           const selection = window.getSelection();
           if (!selection) return;
           selection.removeAllRanges();
           selection.addRange(hit.range);
           longPressRef.current.active = true;
           ignoreDblClickUntilRef.current = Date.now() + 600;
+          lastClickRef.current = { time: 0, x: 0, y: 0 };
         }, LONG_PRESS_MS),
         startX: event.clientX,
         startY: event.clientY,
@@ -613,8 +619,12 @@ export function ReaderView({
     const handleDoubleClick = (event: MouseEvent) => {
       if (Date.now() < ignoreDblClickUntilRef.current) return;
       const hit = wordRangeAtPoint(event.clientX, event.clientY);
-      if (!hit) return;
+      if (!hit || !container.contains(hit.range.startContainer)) return;
       event.preventDefault();
+      clearLongPressTimer();
+      longPressRef.current.active = false;
+      pointerDownRef.current = false;
+      detachPointerListeners();
       window.clearTimeout(selectionTimer);
       openPopup(hit.word, hit.sentence, hit.sentence);
     };
@@ -1068,7 +1078,20 @@ export function ReaderView({
         <div
           className="absolute inset-0 z-40 flex flex-col justify-end bg-black/45 px-3 pt-[calc(env(safe-area-inset-top)+64px)] backdrop-blur-[2px]"
           style={{ paddingBottom: 'calc(70px + env(safe-area-inset-bottom))' }}
-          onClick={closePopup}
+          onPointerDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            // Ignore the tail of the gesture that opened the sheet.
+            if (Date.now() - popupOpenedAtRef.current < 350) return;
+            closePopup();
+          }}
+          onClickCapture={(event) => {
+            // The sheet appears under the finger/button that opened it, so the
+            // leftover click of that same gesture must not hit its controls.
+            if (Date.now() - popupOpenedAtRef.current < 350) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
         >
           <div
             className="mx-auto flex max-h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[23px] bg-sheet shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong"
@@ -1266,7 +1289,10 @@ export function ReaderView({
         <div
           className="absolute inset-0 z-50 flex flex-col justify-end bg-black/45 px-3 pt-[calc(env(safe-area-inset-top)+64px)] backdrop-blur-[2px]"
           style={{ paddingBottom: 'calc(70px + env(safe-area-inset-bottom))' }}
-          onClick={() => setShowToc(false)}
+          onPointerDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            setShowToc(false);
+          }}
         >
           <div
             className="mx-auto flex max-h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[23px] bg-sheet shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong"
@@ -1353,7 +1379,10 @@ export function ReaderView({
         <div
           className="absolute inset-0 z-50 flex flex-col justify-end bg-black/45 px-3 pt-[calc(env(safe-area-inset-top)+64px)] backdrop-blur-[2px]"
           style={{ paddingBottom: 'calc(70px + env(safe-area-inset-bottom))' }}
-          onClick={() => setShowAppearance(false)}
+          onPointerDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            setShowAppearance(false);
+          }}
         >
           <div
             className="no-scrollbar mx-auto max-h-full w-full max-w-[400px] overflow-y-auto"
@@ -1565,9 +1594,11 @@ function elementForNode(node: Node | null): HTMLElement | null {
   return node.parentElement;
 }
 
+const TEXT_BLOCK_SELECTOR = 'p, li, blockquote, h1, h2, h3, h4, h5, h6';
+
 function blockTextForNode(node: Node): string {
   const element = elementForNode(node);
-  const block = element?.closest('p');
+  const block = element?.closest(TEXT_BLOCK_SELECTOR);
   return block?.textContent ?? element?.textContent ?? node.textContent ?? '';
 }
 
@@ -1622,8 +1653,8 @@ function wordRangeAtPoint(
 }
 
 function extractSelectionContext(range: Range, selectedText: string): string {
-  const startBlock = elementForNode(range.startContainer)?.closest('p') ?? null;
-  const endBlock = elementForNode(range.endContainer)?.closest('p') ?? null;
+  const startBlock = elementForNode(range.startContainer)?.closest(TEXT_BLOCK_SELECTOR) ?? null;
+  const endBlock = elementForNode(range.endContainer)?.closest(TEXT_BLOCK_SELECTOR) ?? null;
   const multipleSentences = /[.!?…](?:["'”’)\]]*)\s+\S/.test(selectedText);
 
   if (startBlock && startBlock === endBlock && !multipleSentences) {
