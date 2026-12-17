@@ -54,7 +54,7 @@ const MAX_SELECTION = 1500;
 /** Quotes can span several sentences/paragraphs. */
 const MAX_QUOTE_SELECTION = 4000;
 const LONG_PRESS_MS = 480;
-const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_MS = 360;
 const SELECTION_SETTLE_MS = 380;
 
 const TEXT_SIZE_PRESETS = [
@@ -143,6 +143,23 @@ export function ReaderView({
     updateSelectionDraft(next);
     return next;
   }, [updateSelectionDraft]);
+
+  // Double-click / double-tap: select the word right away so the highlight and
+  // the Translate / Quotes actions appear immediately.
+  const selectWordAtPoint = useCallback(
+    (x: number, y: number) => {
+      const hit = wordRangeAtPoint(x, y);
+      if (!hit) return false;
+
+      const selection = window.getSelection();
+      if (!selection) return false;
+      selection.removeAllRanges();
+      selection.addRange(hit.range);
+      updateSelectionDraft({ text: hit.word, context: hit.sentence });
+      return true;
+    },
+    [updateSelectionDraft]
+  );
 
   // Load book + known dictionary words.
   useEffect(() => {
@@ -476,13 +493,11 @@ export function ReaderView({
             const lastTap = lastTapRef.current;
             if (
               now - lastTap.time < DOUBLE_TAP_MS &&
-              Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 30
+              Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 36
             ) {
               lastTapRef.current = { time: 0, x: 0, y: 0 };
-              const hit = wordAtPoint(event.clientX, event.clientY);
-              if (hit) {
+              if (selectWordAtPoint(event.clientX, event.clientY)) {
                 ignoreDblClickUntilRef.current = now + 500;
-                openPopup(hit.word, hit.sentence, hit.sentence);
               }
             } else {
               lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
@@ -570,11 +585,9 @@ export function ReaderView({
 
     const handleDoubleClick = (event: MouseEvent) => {
       if (Date.now() < ignoreDblClickUntilRef.current) return;
-      const hit = wordAtPoint(event.clientX, event.clientY);
-      if (!hit) return;
       event.preventDefault();
       window.clearTimeout(selectionTimer);
-      openPopup(hit.word, hit.sentence, hit.sentence);
+      selectWordAtPoint(event.clientX, event.clientY);
     };
 
     const handleScroll = () => {
@@ -611,7 +624,7 @@ export function ReaderView({
       document.removeEventListener('pointerdown', handleDocumentPointerDown);
       document.removeEventListener('selectionchange', handleSelectionChange);
     };
-  }, [book?.id, captureSelection, openPopup, updateSelectionDraft]);
+  }, [book?.id, captureSelection, selectWordAtPoint, updateSelectionDraft]);
 
   const handleAddWord = async () => {
     if (!popupText) return;
@@ -1577,11 +1590,6 @@ function wordRangeAtPoint(
     sentence: extractSentence(blockTextForNode(node), word),
     range,
   };
-}
-
-function wordAtPoint(x: number, y: number): { word: string; sentence: string } | null {
-  const hit = wordRangeAtPoint(x, y);
-  return hit ? { word: hit.word, sentence: hit.sentence } : null;
 }
 
 function extractSelectionContext(range: Range, selectedText: string): string {
