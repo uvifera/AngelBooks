@@ -22,7 +22,7 @@ function extractSentenceContaining(fullText: string, matchText: string): string 
 
 /**
  * Renders `text` as React nodes, wrapping every saved dictionary word (or
- * multi-word phrase, e.g. "set up") in the Figma highlighted & underlined pill.
+ * multi-word phrase, e.g. "set up") in an underlined clickable span.
  */
 export function renderUnderlinedText(
   text: string,
@@ -53,8 +53,11 @@ export function renderUnderlinedText(
               tabIndex={0}
               className={
                 options.className ??
-                'inline-flex cursor-pointer items-center justify-center rounded-[5px] bg-selected px-1 text-accent underline decoration-accent decoration-1 underline-offset-4 transition-opacity hover:opacity-90'
+                'cursor-pointer underline decoration-accent decoration-1 underline-offset-4 transition-opacity hover:opacity-80'
               }
+              onClick={() => {
+                options.onWordClick?.(part, extractSentenceContaining(text, part));
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();

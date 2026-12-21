@@ -3,7 +3,6 @@ import {
   addBookReadingTime,
   formatReadingTime,
   getBook,
-  getKnownWords,
   getWords,
   registerReading,
   saveQuote,
@@ -11,7 +10,11 @@ import {
   uid,
   updateBookProgress,
 } from '../data/db';
-import { lookupDictionary, translateText } from '../services/translation';
+import {
+  lookupDictionary,
+  translateText,
+  type DictionaryTranslationGroup,
+} from '../services/translation';
 import { speak } from '../services/tts';
 import type { Book, DictionaryWord, ReaderThemeId, TocEntry } from '../types';
 import { normalizeBookContent } from '../utils/bookContent';
@@ -39,6 +42,7 @@ interface PopupData {
   sentenceTranslation?: string;
   ipa?: string;
   definition?: string;
+  dictionaryTranslations?: DictionaryTranslationGroup[];
   provider?: string;
   error?: string;
   added?: boolean;
@@ -70,7 +74,11 @@ export function ReaderView({
   onSelectTab,
 }: ReaderViewProps) {
   const [book, setBook] = useState<Book | null>(null);
-  const [knownWords, setKnownWords] = useState<string[]>([]);
+  const [dictionaryWords, setDictionaryWords] = useState<DictionaryWord[]>([]);
+  const [quickTranslation, setQuickTranslation] = useState<{
+    word: string;
+    translation: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [scrollPercent, setScrollPercent] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
@@ -85,6 +93,7 @@ export function ReaderView({
   const [popupQuoteText, setPopupQuoteText] = useState<string>('');
   const [popupData, setPopupData] = useState<PopupData>({ loading: false });
   const [quoteSaved, setQuoteSaved] = useState(false);
+  const [dictionaryDraft, setDictionaryDraft] = useState('');
 
   const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
   const [selectionQuoteSaved, setSelectionQuoteSaved] = useState(false);
@@ -92,6 +101,10 @@ export function ReaderView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const selectionBarRef = useRef<HTMLDivElement>(null);
   const selectionDraftRef = useRef<SelectionDraft | null>(null);
+  const dictionaryWordsRef = useRef<DictionaryWord[]>([]);
+  const dictionaryDraftTouchedRef = useRef(false);
+  const quickTimerRef = useRef(0);
+  const quickSuppressUntilRef = useRef(0);
   const popupRequestRef = useRef(0);
   const popupOpenedAtRef = useRef(0);
   const pointerDownRef = useRef(false);
@@ -113,6 +126,30 @@ export function ReaderView({
         : { blocks: [], toc: [], hasHeadings: false },
     [book?.id, book?.blocks, book?.toc]
   );
+
+  const knownWords = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          dictionaryWords
+            .map((word) => word.word.trim().toLowerCase())
+            .filter(Boolean)
+        )
+      ),
+    [dictionaryWords]
+  );
+
+  const dictionaryByWord = useMemo(() => {
+    const map = new Map<string, DictionaryWord>();
+    for (const word of dictionaryWords) {
+      map.set(word.word.trim().toLowerCase(), word);
+    }
+    return map;
+  }, [dictionaryWords]);
+
+  useEffect(() => {
+    return () => window.clearTimeout(quickTimerRef.current);
+  }, []);
 
   const activeTocEntry =
     content.toc.length > 0
@@ -152,7 +189,7 @@ export function ReaderView({
 
     (async () => {
       try {
-        const [nextBook, words] = await Promise.all([getBook(bookId), getKnownWords()]);
+        const [nextBook, words] = await Promise.all([getBook(bookId), getWords()]);
         if (cancelled) return;
         if (!nextBook) {
           setError('This book could not be found.');
@@ -162,7 +199,8 @@ export function ReaderView({
         setScrollPercent(nextBook.progressPercentage);
         setCurrentPage(Math.max(1, nextBook.pageIndex || 1));
         setActiveTocIndex(0);
-        setKnownWords(Array.from(words));
+        dictionaryWordsRef.current = words;
+        setDictionaryWords(words);
       } catch {
         if (!cancelled) setError('Could not load this book.');
       }
@@ -307,7 +345,15 @@ export function ReaderView({
       const cleanSentence = (contextSentence ?? clean).trim().slice(0, MAX_SELECTION);
       const cleanQuote = (quoteText ?? cleanSentence).trim().slice(0, MAX_QUOTE_SELECTION);
       popupOpenedAtRef.current = Date.now();
+      quickSuppressUntilRef.current = Date.now() + 600;
+      setQuickTranslation(null);
       const requestId = ++popupRequestRef.current;
+
+      const saved = dictionaryWordsRef.current.find(
+        (entry) => entry.word.trim().toLowerCase() === clean.toLowerCase()
+      );
+      setDictionaryDraft(saved?.translation ?? '');
+      dictionaryDraftTouchedRef.current = Boolean(saved?.translation);
 
       // Clear any native word selection (iOS may apply its own double-tap
       // selection a moment after the press, which looks like the sheet flickers).
@@ -331,38 +377,75 @@ export function ReaderView({
         proxyBase: settings.proxyBase || undefined,
       };
 
+      const isSingleWord = !/\s/.test(clean);
+      const needSentence = cleanSentence.length > clean.length + 3;
+
+      // Extras (IPA/definition, full sentence translation) load independently
+      // so the word translation appears as soon as it is ready.
+      const dictionaryPromise: Promise<{ ipa?: string; definition?: string }> = isSingleWord
+        ? lookupDictionary(clean)
+        : Promise.resolve({});
+      const sentencePromise = needSentence
+        ? translateText(cleanSentence, translateOpts).catch(() => null)
+        : Promise.resolve(null);
+
+      const applyDictionaryExtras = () => {
+        dictionaryPromise
+          .then((dictionary) => {
+            if (requestId !== popupRequestRef.current) return;
+            if (!dictionary.ipa && !dictionary.definition) return;
+            setPopupData((previous) => ({
+              ...previous,
+              ipa: previous.ipa ?? dictionary.ipa,
+              definition: previous.definition ?? dictionary.definition,
+            }));
+          })
+          .catch(() => {});
+      };
+
+      const applySentenceTranslation = () => {
+        sentencePromise
+          .then((sentenceRes) => {
+            if (requestId !== popupRequestRef.current || !sentenceRes?.text) return;
+            setPopupData((previous) => ({
+              ...previous,
+              sentenceTranslation: sentenceRes.text,
+            }));
+          })
+          .catch(() => {});
+      };
+
       try {
-        const needSentence = cleanSentence.length > clean.length + 3;
-
-        const [wordRes, sentenceRes] = await Promise.all([
-          translateText(clean, translateOpts),
-          needSentence
-            ? translateText(cleanSentence, translateOpts).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-
+        const wordRes = await translateText(clean, translateOpts);
         if (requestId !== popupRequestRef.current) return;
+
+        if (!dictionaryDraftTouchedRef.current && wordRes.text) {
+          setDictionaryDraft(wordRes.text);
+        }
 
         setPopupData({
           loading: false,
           translation: wordRes.text,
-          sentenceTranslation: sentenceRes?.text,
           ipa: wordRes.ipa,
           definition: wordRes.definition,
+          dictionaryTranslations: wordRes.dictionaryTranslations,
           provider: wordRes.provider,
           added: false,
         });
+
+        applyDictionaryExtras();
+        applySentenceTranslation();
       } catch (caught) {
-        // Translation failed entirely — still show IPA/definition if available.
-        const dictionary = await lookupDictionary(clean);
+        // Translation failed (e.g. word not in the dictionary) — show the
+        // message right away and fill IPA/definition when they arrive.
         if (requestId !== popupRequestRef.current) return;
         setPopupData({
           loading: false,
           error: (caught as Error).message,
-          ipa: dictionary.ipa,
-          definition: dictionary.definition,
           added: false,
         });
+        applyDictionaryExtras();
+        applySentenceTranslation();
       }
     },
     [updateSelectionDraft]
@@ -422,6 +505,7 @@ export function ReaderView({
           // A drag/scroll — this press must not count as a tap for double-tap detection.
           touchStartRef.current = null;
           lastTapRef.current = { time: 0, x: 0, y: 0 };
+          quickSuppressUntilRef.current = Date.now() + 400;
         }
         return;
       }
@@ -441,10 +525,12 @@ export function ReaderView({
           Math.hypot(event.clientX - longPress.startX, event.clientY - longPress.startY) > 8
         ) {
           clearLongPressTimer();
+          quickSuppressUntilRef.current = Date.now() + 400;
         }
         return;
       }
 
+      quickSuppressUntilRef.current = Date.now() + 400;
       const caret = caretAtPoint(event.clientX, event.clientY);
       if (caret && container.contains(caret.node)) {
         const selection = window.getSelection();
@@ -604,6 +690,7 @@ export function ReaderView({
           selection.addRange(hit.range);
           longPressRef.current.active = true;
           ignoreDblClickUntilRef.current = Date.now() + 600;
+          quickSuppressUntilRef.current = Date.now() + 600;
           lastClickRef.current = { time: 0, x: 0, y: 0 };
         }, LONG_PRESS_MS),
         startX: event.clientX,
@@ -672,7 +759,19 @@ export function ReaderView({
     const existing = (await getWords()).find(
       (word) => word.word.trim().toLowerCase() === normalized
     );
+    const editedTranslation =
+      dictionaryDraft.trim() ||
+      popupData.translation?.trim() ||
+      existing?.translation?.trim() ||
+      undefined;
+
     if (existing) {
+      if ((existing.translation ?? '') !== (editedTranslation ?? '')) {
+        await saveWord({ ...existing, translation: editedTranslation });
+        const words = await getWords();
+        dictionaryWordsRef.current = words;
+        setDictionaryWords(words);
+      }
       setPopupData((previous) => ({ ...previous, added: true }));
       return;
     }
@@ -682,7 +781,7 @@ export function ReaderView({
       word: popupText.trim(),
       ipa: popupData.ipa,
       definition: popupData.definition,
-      translation: popupData.translation,
+      translation: editedTranslation,
       context: popupSentence || popupText,
       status: 'in-progress',
       sourceBookId: book?.id,
@@ -690,10 +789,19 @@ export function ReaderView({
     };
 
     await saveWord(entry);
-    const known = await getKnownWords();
-    setKnownWords(Array.from(known));
+    const words = await getWords();
+    dictionaryWordsRef.current = words;
+    setDictionaryWords(words);
     setPopupData((previous) => ({ ...previous, added: true }));
   };
+
+  const showQuickTranslation = useCallback((word: string, translation: string) => {
+    window.clearTimeout(quickTimerRef.current);
+    setQuickTranslation({ word, translation });
+    quickTimerRef.current = window.setTimeout(() => {
+      setQuickTranslation(null);
+    }, 2600);
+  }, []);
 
   const handleAddQuote = async () => {
     if (!popupText || !book || quoteSaved) return;
@@ -754,6 +862,8 @@ export function ReaderView({
     setPopupText(null);
     setPopupQuoteText('');
     setQuoteSaved(false);
+    setDictionaryDraft('');
+    dictionaryDraftTouchedRef.current = false;
     window.getSelection()?.removeAllRanges();
     updateSelectionDraft(null);
   };
@@ -784,10 +894,57 @@ export function ReaderView({
   const percentDisplay = Math.round(scrollPercent * 100);
   const readingTime = formatReadingTime(book.readingSeconds);
   const popupIsSingleWord = popupText ? !/\s/.test(popupText.trim()) : true;
+  const savedPopupWord = popupText
+    ? dictionaryByWord.get(popupText.trim().toLowerCase())
+    : undefined;
+  const dictionaryDraftChanged = savedPopupWord
+    ? dictionaryDraft.trim() !== (savedPopupWord.translation ?? '').trim()
+    : false;
+  const popupInDictionary = savedPopupWord
+    ? !dictionaryDraftChanged
+    : Boolean(popupData.added);
+  const mainTranslationKey = (popupData.translation ?? '').trim().toLowerCase();
+  const dictionaryTranslationGroups = (popupData.dictionaryTranslations ?? [])
+    .map((group) => ({
+      ...group,
+      translations: group.translations.filter(
+        (term) => term.trim().toLowerCase() !== mainTranslationKey
+      ),
+    }))
+    .filter((group) => group.translations.length > 0);
+  const activePartOfSpeech = (() => {
+    const groups = popupData.dictionaryTranslations ?? [];
+    const draftKey = dictionaryDraft.trim().toLowerCase();
+    const matchesDraft = draftKey
+      ? groups.find((group) =>
+          group.translations.some((term) => term.trim().toLowerCase() === draftKey)
+        )
+      : undefined;
+    if (matchesDraft?.partOfSpeech) return matchesDraft.partOfSpeech;
+    const matchesMain = groups.find((group) =>
+      group.translations.some((term) => term.trim().toLowerCase() === mainTranslationKey)
+    );
+    return (
+      matchesMain?.partOfSpeech ??
+      groups.find((group) => group.partOfSpeech)?.partOfSpeech
+    );
+  })();
+
   const renderReaderText = (text: string) =>
     renderUnderlinedText(text, knownWords, {
       accent: theme.accent,
       onWordClick: (word, sentence) => {
+        if (Date.now() < quickSuppressUntilRef.current) return;
+        if (window.getSelection()?.toString().trim()) return;
+        const saved = dictionaryByWord.get(word.trim().toLowerCase());
+        if (saved) {
+          const quick =
+            saved.translation?.trim() || saved.definition?.trim() || '';
+          if (quick) {
+            showQuickTranslation(saved.word || word, quick);
+            return;
+          }
+        }
         openPopup(word, sentence, sentence);
       },
     });
@@ -796,7 +953,7 @@ export function ReaderView({
     <div className="relative flex h-full min-h-0 flex-col bg-canvas text-ink transition-colors">
       {/* Top bar matching Figma */}
       <header className="z-20 flex shrink-0 flex-col bg-canvas/95 pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-md">
-        <div className="flex items-center justify-between gap-2 px-4 py-[10px]">
+        <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-2 px-4 py-[10px]">
           <button
             type="button"
             onClick={onBack}
@@ -871,7 +1028,11 @@ export function ReaderView({
       {/* Scrollable book text */}
       <div
         ref={scrollRef}
-        className="reader-surface no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-[12px]"
+        className="reader-surface no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain pb-8 pt-[12px]"
+        style={{
+          paddingLeft: 'max(1.25rem, env(safe-area-inset-left))',
+          paddingRight: 'max(1.25rem, env(safe-area-inset-right))',
+        }}
       >
         {/* Fallback chapter heading for books without structured headings */}
         {!content.hasHeadings && (
@@ -959,14 +1120,16 @@ export function ReaderView({
       </div>
 
       {/* Chapter / time / percentage status bar, sitting above the fixed TabBar */}
-      <div className="z-20 shrink-0 bg-canvas/95 px-5 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 backdrop-blur-md">
-        <div className="h-px w-full bg-line" />
-        <div className="mt-[7px] flex items-center justify-between gap-2 text-[11px] font-semibold leading-[16px] text-dim">
-          <span className="truncate">{chapterLabel}</span>
-          <span className="truncate text-accent">{readingTime} read</span>
-          <span className="shrink-0">
-            {currentPage} · {percentDisplay}%
-          </span>
+      <div className="z-20 shrink-0 bg-canvas/95 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 backdrop-blur-md">
+        <div className="mx-auto w-full max-w-[440px] px-5">
+          <div className="h-px w-full bg-line" />
+          <div className="mt-[7px] flex items-center justify-between gap-2 text-[11px] font-semibold leading-[16px] text-dim">
+            <span className="truncate">{chapterLabel}</span>
+            <span className="truncate text-accent">{readingTime} read</span>
+            <span className="shrink-0">
+              {currentPage} · {percentDisplay}%
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1064,6 +1227,23 @@ export function ReaderView({
         </div>
       )}
 
+      {/* Quick translation when a saved dictionary word is single-tapped in the text */}
+      {quickTranslation && !popupText && !showAppearance && !showToc && !selectionDraft && (
+        <div
+          className="pointer-events-none absolute inset-x-0 z-30 flex justify-center px-4"
+          style={{ bottom: 'calc(118px + env(safe-area-inset-bottom))' }}
+        >
+          <div className="flex max-w-[400px] items-baseline gap-2 rounded-[16px] bg-sheet px-4 py-2.5 shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong">
+            <span className="shrink-0 text-[13px] font-semibold leading-[18px] text-dim">
+              {quickTranslation.word}
+            </span>
+            <span className="min-w-0 break-words text-[15px] font-semibold leading-[20px] text-accent">
+              {quickTranslation.translation}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Persistent TabBar just like the Figma Reader screen */}
       <TabBar
         active={activeTab}
@@ -1097,7 +1277,7 @@ export function ReaderView({
             className="mx-auto flex max-h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[23px] bg-sheet shadow-sheet outline outline-1 -outline-offset-1 outline-line-strong"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-[18px]">
+            <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3.5">
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="truncate text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-accent">
                   {popupIsSingleWord ? 'WORD TRANSLATION' : 'TEXT TRANSLATION'}
@@ -1107,7 +1287,7 @@ export function ReaderView({
                     type="button"
                     onClick={() => speak(popupText)}
                     aria-label="Speak word"
-                    className="flex h-[38px] w-[38px] items-center justify-center rounded-[12px] bg-tinted text-accent transition active:scale-95"
+                    className="flex h-[34px] w-[34px] items-center justify-center rounded-[10px] bg-tinted text-accent transition active:scale-95"
                   >
                     <svg
                       width="19"
@@ -1128,7 +1308,7 @@ export function ReaderView({
                     type="button"
                     onClick={closePopup}
                     aria-label="Close translation sheet"
-                    className="flex h-[38px] w-[38px] items-center justify-center rounded-[12px] bg-tinted text-accent transition active:scale-95"
+                    className="flex h-[34px] w-[34px] items-center justify-center rounded-[10px] bg-tinted text-accent transition active:scale-95"
                   >
                     <svg
                       width="16"
@@ -1145,43 +1325,92 @@ export function ReaderView({
                 </div>
               </div>
 
-              <div className="mt-2 flex flex-wrap items-baseline gap-x-[12px] gap-y-1">
+              <div className="mt-1.5 flex flex-wrap items-baseline gap-x-[10px] gap-y-1">
                 <span
                   className={`max-w-full break-words font-display font-normal text-ink ${
                     popupIsSingleWord
-                      ? 'text-[27px] leading-[34px]'
-                      : 'text-[20px] leading-[28px]'
+                      ? 'text-[23px] leading-[29px]'
+                      : 'text-[18px] leading-[24px]'
                   }`}
                 >
                   {popupText}
                 </span>
                 {popupData.ipa && popupIsSingleWord && (
-                  <span className="text-[14px] font-normal leading-[20px] text-dim">
+                  <span className="text-[13px] font-normal leading-[19px] text-dim">
                     /{popupData.ipa.replace(/^\/+|\/+$/g, '')}/
+                  </span>
+                )}
+                {popupIsSingleWord && activePartOfSpeech && (
+                  <span className="text-[11px] font-semibold uppercase leading-[19px] tracking-[0.8px] text-dim">
+                    {activePartOfSpeech}
                   </span>
                 )}
               </div>
 
               {popupData.loading ? (
-                <div className="flex items-center gap-2 py-3 text-sm text-dim">
+                <div className="flex items-center gap-2 py-2 text-sm text-dim">
                   <span className="h-4 w-4 animate-spin rounded-full border-2 border-line border-t-accent" />
                   <span>Translating…</span>
                 </div>
               ) : (
                 <>
-                  <p className="mt-2 max-h-[28dvh] overflow-y-auto break-words text-[19px] font-semibold leading-[26px] text-accent">
+                  <p className="mt-1.5 max-h-[26dvh] overflow-y-auto break-words text-[17px] font-semibold leading-[23px] text-accent">
                     {popupData.translation ?? popupData.error ?? 'No translation available.'}
                   </p>
 
+                  {popupIsSingleWord && dictionaryTranslationGroups.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-[5px]">
+                      {dictionaryTranslationGroups.flatMap((group) =>
+                        group.translations.map((term) => {
+                          const isSelected =
+                            dictionaryDraft.trim().toLowerCase() ===
+                            term.trim().toLowerCase();
+                          return (
+                            <button
+                              key={term}
+                              type="button"
+                              onClick={() => {
+                                dictionaryDraftTouchedRef.current = true;
+                                setDictionaryDraft(term);
+                              }}
+                              className={`rounded-full px-2 py-[3px] text-[12px] font-semibold leading-[17px] transition active:scale-95 ${
+                                isSelected
+                                  ? 'bg-selected text-ink outline outline-1 -outline-offset-1 outline-accent/60'
+                                  : 'bg-tinted text-accent'
+                              }`}
+                            >
+                              {term}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+
+                  {popupIsSingleWord && (
+                    <input
+                      id="dictionary-word-translation"
+                      type="text"
+                      aria-label="Dictionary translation"
+                      value={dictionaryDraft}
+                      onChange={(event) => {
+                        dictionaryDraftTouchedRef.current = true;
+                        setDictionaryDraft(event.target.value);
+                      }}
+                      placeholder={popupData.translation ?? 'Dictionary translation'}
+                      className="mt-2 w-full rounded-[10px] bg-tinted px-2.5 py-1.5 text-[14px] font-semibold leading-[20px] text-ink outline outline-1 -outline-offset-1 outline-line-strong placeholder:text-dim/70 focus:outline-accent"
+                    />
+                  )}
+
                   {(popupIsSingleWord || popupData.sentenceTranslation) && (
                     <>
-                      <div className="my-3 h-px w-full bg-line" />
+                      <div className="my-2 h-px w-full bg-line" />
 
-                      <div className="flex w-full flex-col items-start gap-[4px]">
-                        <span className="text-[11px] font-bold uppercase leading-[16px] tracking-[1.40px] text-dim">
+                      <div className="flex w-full flex-col items-start gap-[2px]">
+                        <span className="text-[10px] font-bold uppercase leading-[14px] tracking-[1.20px] text-dim">
                           FULL SENTENCE
                         </span>
-                        <p className="max-h-[30dvh] w-full overflow-y-auto break-words text-[14px] font-normal leading-[21px] text-ink">
+                        <p className="max-h-[24dvh] w-full overflow-y-auto break-words text-[13px] font-normal leading-[19px] text-ink">
                           {popupData.sentenceTranslation ??
                             popupData.definition ??
                             popupData.translation ??
@@ -1195,13 +1424,13 @@ export function ReaderView({
             </div>
 
             {/* Actions stay pinned at the bottom of the popup */}
-            <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-sheet/95 p-3">
+            <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-sheet/95 p-2.5">
               <button
                 type="button"
                 onClick={handleAddWord}
-                className="flex h-[46px] min-w-0 items-center justify-center gap-[6px] rounded-[12px] bg-action px-2 text-[13px] font-bold leading-[18px] text-action-ink transition active:scale-[0.99]"
+                className="flex h-[42px] min-w-0 items-center justify-center gap-[6px] rounded-[12px] bg-action px-2 text-[13px] font-bold leading-[18px] text-action-ink transition active:scale-[0.99]"
               >
-                {popupData.added ? (
+                {popupInDictionary ? (
                   <>
                     <svg
                       width="16"
@@ -1217,6 +1446,24 @@ export function ReaderView({
                       <path d="M20 6 9 17l-5-5" />
                     </svg>
                     <span className="truncate">In dictionary</span>
+                  </>
+                ) : savedPopupWord && dictionaryDraftChanged ? (
+                  <>
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="shrink-0"
+                    >
+                      <path d="M4 20h4l10-10-4-4L4 16v4Z" />
+                      <path d="m13.5 6.5 4 4" />
+                    </svg>
+                    <span className="truncate">Update translation</span>
                   </>
                 ) : (
                   <>
@@ -1240,7 +1487,7 @@ export function ReaderView({
               <button
                 type="button"
                 onClick={handleAddQuote}
-                className="flex h-[46px] min-w-0 items-center justify-center gap-[6px] rounded-[12px] bg-tinted px-2 text-[13px] font-bold leading-[18px] text-accent outline outline-1 -outline-offset-1 outline-line-strong transition active:scale-[0.99]"
+                className="flex h-[42px] min-w-0 items-center justify-center gap-[6px] rounded-[12px] bg-tinted px-2 text-[13px] font-bold leading-[18px] text-accent outline outline-1 -outline-offset-1 outline-line-strong transition active:scale-[0.99]"
               >
                 {quoteSaved ? (
                   <>

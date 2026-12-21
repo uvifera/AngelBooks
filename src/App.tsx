@@ -42,7 +42,11 @@ export default function App() {
   return (
     <ThemeProvider>
       <div className="fixed inset-0 flex h-dvh justify-center overflow-hidden bg-canvas">
-        <div className="relative flex h-full w-full max-w-[440px] flex-col overflow-hidden bg-canvas text-ink shadow-2xl transition-colors duration-300">
+        <div
+          className={`relative flex h-full w-full flex-col overflow-hidden bg-canvas text-ink transition-colors duration-300 ${
+            (activeBookId || tab === 'text') && !showSettings ? '' : 'max-w-[440px] shadow-2xl'
+          }`}
+        >
           {showSettings ? (
             <main className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain">
               <SettingsView onBack={() => setShowSettings(false)} />

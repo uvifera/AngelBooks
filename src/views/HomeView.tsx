@@ -22,6 +22,16 @@ interface HomeViewProps {
 
 const WEEK_DAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
+// Samsung Internet / Android file pickers often ignore extension-based accept
+// lists (".epub,.txt") and open the media picker (Gallery/Video) instead of the
+// file manager. Explicit MIME types work reliably there; desktop and iOS keep
+// the extension list as well.
+const IS_ANDROID =
+  typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+const BOOK_FILE_ACCEPT = IS_ANDROID
+  ? 'text/plain,application/epub+zip'
+  : '.epub,.txt,text/plain,application/epub+zip';
+
 export function HomeView({ onOpenBook, onOpenSettings }: HomeViewProps) {
   const [books, setBooks] = useState<Book[]>([]);
   const [progress, setProgress] = useState<UserProgress | null>(null);
@@ -275,7 +285,7 @@ export function HomeView({ onOpenBook, onOpenSettings }: HomeViewProps) {
             <input
               ref={inputRef}
               type="file"
-              accept=".epub,.txt"
+              accept={BOOK_FILE_ACCEPT}
               multiple
               className="hidden"
               onChange={handleFiles}

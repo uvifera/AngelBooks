@@ -64,11 +64,11 @@ web/
 3. Share → **Add to Home Screen**.
 4. Launch from the home screen — it opens standalone with the black-translucent status bar.
 
-`manifest.webmanifest` uses `display: "standalone"`, `orientation: "portrait"`, and `index.html` contains `apple-mobile-web-app-capable=yes` plus `apple-mobile-web-app-status-bar-style=black-translucent`.
+`manifest.webmanifest` uses `display: "standalone"`, `orientation: "any"` (portrait and landscape), and `index.html` contains `apple-mobile-web-app-capable=yes` plus `apple-mobile-web-app-status-bar-style=black-translucent`.
 
 ### Icons
 
-The manifest references `icons/icon-192.png` and `icons/icon-512.png`. Export them from `public/icons/icon.svg` (or replace with your own art). iOS uses `apple-touch-icon`; point it at a PNG for the sharpest result.
+The manifest references `icons/icon-192.png` and `icons/icon-512.png` (relative to the manifest, so they resolve correctly under the `/AngelBooks/` base path). Export them from `public/icons/icon.svg` (or replace with your own art). iOS uses `apple-touch-icon`; it points to the PNG because iOS does not support SVG for home-screen icons. After replacing the icon, re-add the site to the home screen for iOS to pick up the new image.
 
 ### Gallery video
 

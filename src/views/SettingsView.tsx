@@ -450,9 +450,22 @@ export function SettingsView({ onBack }: SettingsViewProps) {
           )}
         </Section>
 
-        <p className="pt-2 text-center text-[11px] text-dim/70">
-          AngelBooks · personal use only · v2.0
-        </p>
+        <div className="flex flex-col items-center gap-1.5 pt-2">
+          <p className="text-center text-[11px] text-dim/70">
+            Feedback:{' '}
+            <a
+              href="https://instagram.com/uviferae"
+              target="_blank"
+              rel="noreferrer"
+              className="font-semibold text-accent"
+            >
+              Instagram @uviferae
+            </a>
+          </p>
+          <p className="text-center text-[11px] text-dim/70">
+            AngelBooks · personal use only · v2.0
+          </p>
+        </div>
       </div>
     </div>
   );
