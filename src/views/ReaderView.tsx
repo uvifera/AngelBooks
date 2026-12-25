@@ -19,6 +19,11 @@ import { speak } from '../services/tts';
 import type { Book, DictionaryWord, ReaderThemeId, TocEntry } from '../types';
 import { normalizeBookContent } from '../utils/bookContent';
 import { renderUnderlinedText } from '../utils/underline';
+import { extractSentenceAtOffset } from '../utils/sentences';
+import {
+  findDictionaryWordForForm,
+  generateWordForms,
+} from '../utils/wordForms';
 import {
   figmaThemeOrder,
   readerThemes,
@@ -40,8 +45,10 @@ interface PopupData {
   loading: boolean;
   translation?: string;
   sentenceTranslation?: string;
+  sentenceLoading?: boolean;
   ipa?: string;
   definition?: string;
+  lemma?: string;
   dictionaryTranslations?: DictionaryTranslationGroup[];
   provider?: string;
   error?: string;
@@ -55,11 +62,10 @@ interface SelectionDraft {
 
 /** Long paragraphs/sentences are allowed; the popup scrolls internally. */
 const MAX_SELECTION = 1500;
-/** Quotes can span several sentences/paragraphs. */
-const MAX_QUOTE_SELECTION = 4000;
 const LONG_PRESS_MS = 480;
 const DOUBLE_TAP_MS = 360;
 const SELECTION_SETTLE_MS = 380;
+const WORDS_PER_PAGE = 300;
 
 const TEXT_SIZE_PRESETS = [
   { id: 'small', label: 'Small', size: 17, previewSize: 16 },
@@ -127,17 +133,18 @@ export function ReaderView({
     [book?.id, book?.blocks, book?.toc]
   );
 
-  const knownWords = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          dictionaryWords
-            .map((word) => word.word.trim().toLowerCase())
-            .filter(Boolean)
-        )
-      ),
-    [dictionaryWords]
-  );
+  const savedWordByForm = useMemo(() => {
+    const map = new Map<string, DictionaryWord>();
+    for (const entry of dictionaryWords) {
+      for (const form of generateWordForms(entry.word)) {
+        const key = form.trim().toLowerCase();
+        if (key && !map.has(key)) map.set(key, entry);
+      }
+    }
+    return map;
+  }, [dictionaryWords]);
+
+  const knownWords = useMemo(() => Array.from(savedWordByForm.keys()), [savedWordByForm]);
 
   const dictionaryByWord = useMemo(() => {
     const map = new Map<string, DictionaryWord>();
@@ -146,6 +153,26 @@ export function ReaderView({
     }
     return map;
   }, [dictionaryWords]);
+
+  const blockStartPages = useMemo(() => {
+    const wordCount = (text?: string) =>
+      text ? text.split(/\s+/).filter(Boolean).length : 0;
+    const totalWords = content.blocks.reduce(
+      (total, block) => total + wordCount(block.text),
+      0
+    );
+    const totalPages = Math.max(1, Math.ceil(totalWords / WORDS_PER_PAGE));
+    const pages: number[] = [];
+    let wordsBefore = 0;
+    content.blocks.forEach((block, index) => {
+      pages[index] = Math.min(
+        totalPages,
+        Math.max(1, Math.floor(wordsBefore / WORDS_PER_PAGE) + 1)
+      );
+      wordsBefore += wordCount(block.text);
+    });
+    return pages;
+  }, [content.blocks]);
 
   useEffect(() => {
     return () => window.clearTimeout(quickTimerRef.current);
@@ -235,7 +262,7 @@ export function ReaderView({
       (total, block) => total + (block.text ? block.text.split(/\s+/).length : 0),
       0
     );
-    const totalPages = Math.max(1, Math.ceil(wordCount / 300));
+    const totalPages = Math.max(1, Math.ceil(wordCount / WORDS_PER_PAGE));
     let timer = 0;
 
     const onScroll = () => {
@@ -343,15 +370,17 @@ export function ReaderView({
       if (!clean || clean.length > MAX_SELECTION) return;
 
       const cleanSentence = (contextSentence ?? clean).trim().slice(0, MAX_SELECTION);
-      const cleanQuote = (quoteText ?? cleanSentence).trim().slice(0, MAX_QUOTE_SELECTION);
+      const cleanQuote = (quoteText ?? cleanSentence).trim();
+      const isSingleWord = !/\s/.test(clean);
+      const needSentence =
+        cleanSentence.replace(/\s+/g, ' ').trim().toLowerCase() !==
+        clean.replace(/\s+/g, ' ').trim().toLowerCase();
       popupOpenedAtRef.current = Date.now();
       quickSuppressUntilRef.current = Date.now() + 600;
       setQuickTranslation(null);
       const requestId = ++popupRequestRef.current;
 
-      const saved = dictionaryWordsRef.current.find(
-        (entry) => entry.word.trim().toLowerCase() === clean.toLowerCase()
-      );
+      const saved = findDictionaryWordForForm(dictionaryWordsRef.current, clean);
       setDictionaryDraft(saved?.translation ?? '');
       dictionaryDraftTouchedRef.current = Boolean(saved?.translation);
 
@@ -366,7 +395,11 @@ export function ReaderView({
       setPopupText(clean);
       setPopupSentence(cleanSentence);
       setPopupQuoteText(cleanQuote);
-      setPopupData({ loading: true, added: false });
+      setPopupData({
+        loading: true,
+        added: false,
+        sentenceLoading: needSentence,
+      });
       setQuoteSaved(false);
 
       const settings = loadSettings();
@@ -377,17 +410,14 @@ export function ReaderView({
         proxyBase: settings.proxyBase || undefined,
       };
 
-      const isSingleWord = !/\s/.test(clean);
-      const needSentence = cleanSentence.length > clean.length + 3;
-
       // Extras (IPA/definition, full sentence translation) load independently
       // so the word translation appears as soon as it is ready.
       const dictionaryPromise: Promise<{ ipa?: string; definition?: string }> = isSingleWord
         ? lookupDictionary(clean)
         : Promise.resolve({});
       const sentencePromise = needSentence
-        ? translateText(cleanSentence, translateOpts).catch(() => null)
-        : Promise.resolve(null);
+        ? translateText(cleanSentence, translateOpts)
+        : null;
 
       const applyDictionaryExtras = () => {
         dictionaryPromise
@@ -404,16 +434,27 @@ export function ReaderView({
       };
 
       const applySentenceTranslation = () => {
+        if (!sentencePromise) return;
         sentencePromise
           .then((sentenceRes) => {
-            if (requestId !== popupRequestRef.current || !sentenceRes?.text) return;
+            if (requestId !== popupRequestRef.current) return;
             setPopupData((previous) => ({
               ...previous,
               sentenceTranslation: sentenceRes.text,
+              sentenceLoading: false,
             }));
           })
-          .catch(() => {});
+          .catch(() => {
+            if (requestId !== popupRequestRef.current) return;
+            setPopupData((previous) => ({
+              ...previous,
+              sentenceLoading: false,
+            }));
+          });
       };
+
+      applyDictionaryExtras();
+      applySentenceTranslation();
 
       try {
         const wordRes = await translateText(clean, translateOpts);
@@ -423,29 +464,28 @@ export function ReaderView({
           setDictionaryDraft(wordRes.text);
         }
 
-        setPopupData({
+        setPopupData((previous) => ({
+          ...previous,
           loading: false,
+          error: undefined,
           translation: wordRes.text,
-          ipa: wordRes.ipa,
-          definition: wordRes.definition,
+          ipa: wordRes.ipa ?? previous.ipa,
+          definition: wordRes.definition ?? previous.definition,
+          lemma: wordRes.lemma,
           dictionaryTranslations: wordRes.dictionaryTranslations,
           provider: wordRes.provider,
           added: false,
-        });
-
-        applyDictionaryExtras();
-        applySentenceTranslation();
+        }));
       } catch (caught) {
-        // Translation failed (e.g. word not in the dictionary) — show the
-        // message right away and fill IPA/definition when they arrive.
+        // Word not found in the static dictionaries — show that right away.
         if (requestId !== popupRequestRef.current) return;
-        setPopupData({
+        setPopupData((previous) => ({
+          ...previous,
           loading: false,
+          translation: undefined,
           error: (caught as Error).message,
           added: false,
-        });
-        applyDictionaryExtras();
-        applySentenceTranslation();
+        }));
       }
     },
     [updateSelectionDraft]
@@ -755,10 +795,7 @@ export function ReaderView({
   const handleAddWord = async () => {
     if (!popupText) return;
 
-    const normalized = popupText.trim().toLowerCase();
-    const existing = (await getWords()).find(
-      (word) => word.word.trim().toLowerCase() === normalized
-    );
+    const existing = findDictionaryWordForForm(await getWords(), popupText);
     const editedTranslation =
       dictionaryDraft.trim() ||
       popupData.translation?.trim() ||
@@ -778,7 +815,7 @@ export function ReaderView({
 
     const entry: DictionaryWord = {
       id: uid(),
-      word: popupText.trim(),
+      word: popupData.lemma?.trim() || popupText.trim(),
       ipa: popupData.ipa,
       definition: popupData.definition,
       translation: editedTranslation,
@@ -895,7 +932,8 @@ export function ReaderView({
   const readingTime = formatReadingTime(book.readingSeconds);
   const popupIsSingleWord = popupText ? !/\s/.test(popupText.trim()) : true;
   const savedPopupWord = popupText
-    ? dictionaryByWord.get(popupText.trim().toLowerCase())
+    ? dictionaryByWord.get(popupText.trim().toLowerCase()) ??
+      savedWordByForm.get(popupText.trim().toLowerCase())
     : undefined;
   const dictionaryDraftChanged = savedPopupWord
     ? dictionaryDraft.trim() !== (savedPopupWord.translation ?? '').trim()
@@ -929,6 +967,11 @@ export function ReaderView({
       groups.find((group) => group.partOfSpeech)?.partOfSpeech
     );
   })();
+  const popupHasSentence = (() => {
+    const wordKey = (popupText ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const sentenceKey = popupSentence.replace(/\s+/g, ' ').trim().toLowerCase();
+    return Boolean(sentenceKey && sentenceKey !== wordKey);
+  })();
 
   const renderReaderText = (text: string) =>
     renderUnderlinedText(text, knownWords, {
@@ -936,12 +979,12 @@ export function ReaderView({
       onWordClick: (word, sentence) => {
         if (Date.now() < quickSuppressUntilRef.current) return;
         if (window.getSelection()?.toString().trim()) return;
-        const saved = dictionaryByWord.get(word.trim().toLowerCase());
+        const saved = savedWordByForm.get(word.trim().toLowerCase());
         if (saved) {
           const quick =
             saved.translation?.trim() || saved.definition?.trim() || '';
           if (quick) {
-            showQuickTranslation(saved.word || word, quick);
+            showQuickTranslation(word.trim(), quick);
             return;
           }
         }
@@ -1402,7 +1445,7 @@ export function ReaderView({
                     />
                   )}
 
-                  {(popupIsSingleWord || popupData.sentenceTranslation) && (
+                  {popupHasSentence && (
                     <>
                       <div className="my-2 h-px w-full bg-line" />
 
@@ -1412,9 +1455,9 @@ export function ReaderView({
                         </span>
                         <p className="max-h-[24dvh] w-full overflow-y-auto break-words text-[13px] font-normal leading-[19px] text-ink">
                           {popupData.sentenceTranslation ??
-                            popupData.definition ??
-                            popupData.translation ??
-                            popupSentence}
+                            (popupData.sentenceLoading
+                              ? 'Translating sentence…'
+                              : 'Sentence translation unavailable.')}
                         </p>
                       </div>
                     </>
@@ -1610,6 +1653,13 @@ export function ReaderView({
                           }`}
                         >
                           {entry.title}
+                        </span>
+                        <span
+                          className={`mt-[1px] shrink-0 text-[11px] font-semibold leading-[20px] tabular-nums ${
+                            isActive ? 'text-accent' : 'text-dim'
+                          }`}
+                        >
+                          p. {blockStartPages[entry.blockIndex] ?? 1}
                         </span>
                       </button>
                     );
@@ -1826,15 +1876,6 @@ export function AppearanceSheet({
   );
 }
 
-function extractSentence(fullText: string, word: string): string {
-  const sentences = fullText
-    .split(/(?<=[.!?…])\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const lower = word.toLowerCase();
-  return sentences.find((s) => s.toLowerCase().includes(lower)) ?? fullText.slice(0, 400);
-}
-
 function elementForNode(node: Node | null): HTMLElement | null {
   if (!node) return null;
   if (node instanceof HTMLElement) return node;
@@ -1843,10 +1884,15 @@ function elementForNode(node: Node | null): HTMLElement | null {
 
 const TEXT_BLOCK_SELECTOR = 'p, li, blockquote, h1, h2, h3, h4, h5, h6';
 
-function blockTextForNode(node: Node): string {
-  const element = elementForNode(node);
-  const block = element?.closest(TEXT_BLOCK_SELECTOR);
-  return block?.textContent ?? element?.textContent ?? node.textContent ?? '';
+function textOffsetInBlock(block: HTMLElement, node: Node, offset: number): number {
+  try {
+    const preRange = document.createRange();
+    preRange.selectNodeContents(block);
+    preRange.setEnd(node, offset);
+    return preRange.toString().length;
+  } catch {
+    return 0;
+  }
 }
 
 function caretAtPoint(x: number, y: number): { node: Node; offset: number } | null {
@@ -1892,22 +1938,35 @@ function wordRangeAtPoint(
   range.setStart(node, start);
   range.setEnd(node, end);
 
+  const block = elementForNode(node)?.closest<HTMLElement>(TEXT_BLOCK_SELECTOR) ?? null;
+  const blockText = block?.textContent ?? text;
+  const wordOffsetInBlock = block ? textOffsetInBlock(block, node, start) : start;
+
   return {
     word,
-    sentence: extractSentence(blockTextForNode(node), word),
+    sentence: extractSentenceAtOffset(blockText, wordOffsetInBlock),
     range,
   };
 }
 
 function extractSelectionContext(range: Range, selectedText: string): string {
-  const startBlock = elementForNode(range.startContainer)?.closest(TEXT_BLOCK_SELECTOR) ?? null;
-  const endBlock = elementForNode(range.endContainer)?.closest(TEXT_BLOCK_SELECTOR) ?? null;
+  const startBlock =
+    elementForNode(range.startContainer)?.closest<HTMLElement>(TEXT_BLOCK_SELECTOR) ?? null;
+  const endBlock =
+    elementForNode(range.endContainer)?.closest<HTMLElement>(TEXT_BLOCK_SELECTOR) ?? null;
   const multipleSentences = /[.!?…](?:["'”’)\]]*)\s+\S/.test(selectedText);
 
   if (startBlock && startBlock === endBlock && !multipleSentences) {
     const blockText = startBlock.textContent ?? '';
-    const sentence = extractSentence(blockText, selectedText);
-    if (sentence.toLowerCase().includes(selectedText.toLowerCase())) return sentence;
+    const startOffset = textOffsetInBlock(
+      startBlock,
+      range.startContainer,
+      range.startOffset
+    );
+    const sentence = extractSentenceAtOffset(blockText, startOffset);
+    const normalizedSentence = sentence.replace(/\s+/g, ' ').trim().toLowerCase();
+    const normalizedSelected = selectedText.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (normalizedSentence.includes(normalizedSelected)) return sentence;
   }
 
   return selectedText;
@@ -1923,6 +1982,6 @@ function getSelectionInfo(container: HTMLElement): SelectionDraft | null {
   const raw = selection.toString().replace(/\s+/g, ' ').trim();
   if (!raw) return null;
 
-  const text = raw.slice(0, MAX_QUOTE_SELECTION).trim();
+  const text = raw.trim();
   return { text, context: extractSelectionContext(range, text) };
 }

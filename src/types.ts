@@ -77,7 +77,7 @@ export interface UserProgress {
   goalMinutes: number;
 }
 
-export type TranslationProvider = 'deepl' | 'yandex' | 'mymemory';
+export type TranslationProvider = 'deepl' | 'yandex' | 'google' | 'mymemory';
 
 export interface ProviderLimit {
   limitReached: boolean;

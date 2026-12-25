@@ -41,7 +41,7 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      <div className="fixed inset-0 flex h-dvh justify-center overflow-hidden bg-canvas">
+      <div className="fixed inset-0 flex justify-center overflow-hidden bg-canvas">
         <div
           className={`relative flex h-full w-full flex-col overflow-hidden bg-canvas text-ink transition-colors duration-300 ${
             (activeBookId || tab === 'text') && !showSettings ? '' : 'max-w-[440px] shadow-2xl'

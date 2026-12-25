@@ -90,7 +90,7 @@ export function TabBar({ active, onChange, hidden }: TabBarProps) {
 
   return (
     <nav
-      className="fixed bottom-0 left-0 z-50 w-full border-t border-line bg-card/95 backdrop-blur-xl transition-colors"
+      className="absolute inset-x-0 bottom-0 z-50 w-full border-t border-line bg-card/95 backdrop-blur-xl transition-colors"
       style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
     >
       <div className="flex h-[62px] w-full items-stretch justify-between gap-0.5 px-1">

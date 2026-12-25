@@ -11,6 +11,8 @@ export interface TranslationResult {
   provider: TranslationProvider | 'wiktionary';
   ipa?: string;
   definition?: string;
+  /** Base form (lemma) when the looked-up word was an inflected form. */
+  lemma?: string;
   /** Additional Russian translations grouped by part of speech. */
   dictionaryTranslations?: DictionaryTranslationGroup[];
 }
@@ -22,7 +24,7 @@ export interface TranslationOptions {
   /**
    * Optional base URL of a CORS proxy that forwards the same paths, e.g.
    * `https://my-proxy.workers.dev`. When empty, requests go straight to the
-   * provider (MyMemory allows it; DeepL/Yandex usually need a proxy).
+   * provider (Google/MyMemory allow it; DeepL/Yandex usually need a proxy).
    */
   proxyBase?: string;
 }
@@ -38,12 +40,13 @@ class ProviderError extends Error {
 
 const TARGET = 'ru';
 const SOURCE = 'en';
+const CYRILLIC_RE = /[А-Яа-яЁё]/;
 
-/** Never let a stalled provider leave the pop-up spinning forever. */
+/** Never let a stalled request leave the pop-up spinning forever. */
 async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
-  timeoutMs = 10_000
+  timeoutMs = 8_000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -58,24 +61,35 @@ async function fetchWithTimeout(
 // Monthly limit reset
 // ---------------------------------------------------------------------------
 
+function defaultLimits(): ApiLog['limits'] {
+  return {
+    deepl: { limitReached: false },
+    yandex: { limitReached: false },
+    google: { limitReached: false },
+    mymemory: { limitReached: false },
+  };
+}
+
 /**
- * DeepL and Yandex quotas reset monthly. This runs at app launch and before
- * every translation. Whenever the stored `YYYY-MM` differs from the current
- * month it clears every `limitReached` flag, so the first request of a new
- * month automatically retries DeepL — no user action needed.
+ * DeepL and Yandex quotas reset monthly. Whenever the stored `YYYY-MM` differs
+ * from the current month every `limitReached` flag is cleared so the first
+ * request of a new month automatically retries the configured providers.
  */
 export async function refreshMonthlyLimits(): Promise<ApiLog> {
   const log = await getApiLog();
   const current = monthKey();
 
   if (log.lastResetMonth !== current) {
-    log.limits = {
-      deepl: { limitReached: false },
-      yandex: { limitReached: false },
-      mymemory: { limitReached: false },
-    };
+    log.limits = defaultLimits();
     log.lastResetMonth = current;
     log.lastError = undefined;
+    await saveApiLog(log);
+    return log;
+  }
+
+  const existing = (log.limits ?? {}) as Partial<ApiLog['limits']>;
+  if (!existing.deepl || !existing.yandex || !existing.google || !existing.mymemory) {
+    log.limits = { ...defaultLimits(), ...existing };
     await saveApiLog(log);
   }
 
@@ -120,10 +134,15 @@ export async function lookupDictionary(
 }
 
 // ---------------------------------------------------------------------------
-// Static dictionary (English Wiktionary) — Russian translations for words
+// Static dictionaries (English Wiktionary + Russian Wiktionary)
+//
+// Word translations NEVER go through machine translation. Both dictionaries
+// are queried in parallel and their Russian translations are merged, grouped
+// by part of speech. Machine translators are only used for sentences/passages.
 // ---------------------------------------------------------------------------
 
-const WIKTIONARY_API = 'https://en.wiktionary.org/w/api.php';
+const EN_WIKTIONARY_API = 'https://en.wiktionary.org/w/api.php';
+const RU_WIKTIONARY_API = 'https://ru.wiktionary.org/w/api.php';
 
 const POS_HEADINGS = new Set([
   'noun',
@@ -154,6 +173,40 @@ const POS_HEADINGS = new Set([
   'root',
 ]);
 
+const RU_PARTS_OF_SPEECH: Array<[string, string]> = [
+  ['модальный глагол', 'modal verb'],
+  ['деепричастие', 'adverb'],
+  ['существительное', 'noun'],
+  ['прилагательное', 'adjective'],
+  ['местоимение', 'pronoun'],
+  ['числительное', 'numeral'],
+  ['междометие', 'interjection'],
+  ['фразеологизм', 'phrase'],
+  ['причастие', 'participle'],
+  ['предлог', 'preposition'],
+  ['частица', 'particle'],
+  ['пословица', 'proverb'],
+  ['поговорка', 'proverb'],
+  ['наречие', 'adverb'],
+  ['глагол', 'verb'],
+  ['союз', 'conjunction'],
+];
+
+const RU_TEMPLATE_POS: Record<string, string> = {
+  сущ: 'noun',
+  гл: 'verb',
+  глаг: 'verb',
+  прил: 'adjective',
+  нар: 'adverb',
+  мест: 'pronoun',
+  числ: 'numeral',
+  предл: 'preposition',
+  союз: 'conjunction',
+  част: 'particle',
+  межд: 'interjection',
+  фраз: 'phrase',
+};
+
 interface WiktionaryParsed {
   groups: DictionaryTranslationGroup[];
   mainTranslation?: string;
@@ -166,20 +219,40 @@ interface WiktionaryEntry {
   translations: DictionaryTranslationGroup[];
   mainTranslation?: string;
   ipa?: string;
+  lemma?: string;
 }
 
-const wiktionaryCache = new Map<string, Promise<WiktionaryEntry>>();
+/** Normalizes a word/phrase for dictionary lookup (trim quotes/punctuation). */
+function normalizeDictionaryQuery(text: string): string {
+  return text
+    .trim()
+    .replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '')
+    .replace(/^['’-]+|['’-]+$/g, '')
+    .replace(/[’]/g, "'")
+    .replace(/\s+/g, ' ');
+}
 
 function isDictionaryLookupCandidate(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 60) return false;
-  if (!/^[A-Za-z][A-Za-z'’\- ]*$/.test(trimmed)) return false;
-  return trimmed.split(/\s+/).length <= 4;
+  const normalized = normalizeDictionaryQuery(text);
+  if (!normalized || normalized.length > 60) return false;
+  if (!/^[A-Za-z][A-Za-z'\- ]*$/.test(normalized)) return false;
+  return normalized.split(/\s+/).length <= 4;
 }
 
-async function fetchWiktionaryWikitext(title: string): Promise<string | null> {
+function isValidRussianTranslation(term: string): boolean {
+  if (!term || term.length > 80) return false;
+  if (!CYRILLIC_RE.test(term)) return false;
+  // Reject mixed-script artifacts (e.g. "вариант sick").
+  return !/[A-Za-z{}[\]|<>]/.test(term);
+}
+
+async function fetchWiktionaryWikitext(
+  apiBase: string,
+  title: string,
+  timeoutMs = 4_500
+): Promise<string | null> {
   try {
-    const url = new URL(WIKTIONARY_API);
+    const url = new URL(apiBase);
     url.searchParams.set('action', 'parse');
     url.searchParams.set('page', title);
     url.searchParams.set('prop', 'wikitext');
@@ -187,7 +260,7 @@ async function fetchWiktionaryWikitext(title: string): Promise<string | null> {
     url.searchParams.set('origin', '*');
     url.searchParams.set('redirects', '1');
 
-    const response = await fetchWithTimeout(url.toString(), {}, 4_500);
+    const response = await fetchWithTimeout(url.toString(), {}, timeoutMs);
     if (!response.ok) return null;
 
     const data = (await response.json()) as {
@@ -201,15 +274,6 @@ async function fetchWiktionaryWikitext(title: string): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-function extractEnglishWikitext(wikitext: string): string {
-  const startMatch = /^==\s*English\s*==\s*$/m.exec(wikitext);
-  if (!startMatch) return '';
-  const start = startMatch.index + startMatch[0].length;
-  const rest = wikitext.slice(start);
-  const nextLanguage = /^==\s*[^=\s][^=]*\s*==\s*$/m.exec(rest);
-  return nextLanguage ? rest.slice(0, nextLanguage.index) : rest;
 }
 
 function cleanRussianTranslation(raw: string): string {
@@ -232,13 +296,13 @@ function cleanRussianTranslation(raw: string): string {
 function extractRussianTerms(line: string): string[] {
   const terms: string[] = [];
   const pattern =
-    /\{\{\s*(t[^|}]*)\|\s*ru\s*\|\s*((?:\[\[[^\]]*\]\]|[^|}])+)[^}]*\}\}/gi;
+    /\{\{\s*(t[^|}]*|l)\|\s*ru\s*\|\s*((?:\[\[[^\]]*\]\]|[^|}])+)[^}]*\}\}/gi;
   let match = pattern.exec(line);
   while (match) {
     const templateName = match[1].trim().toLowerCase();
     if (!templateName.includes('needed') && !templateName.includes('wanted')) {
       const term = cleanRussianTranslation(match[2]);
-      if (term) terms.push(term);
+      if (isValidRussianTranslation(term)) terms.push(term);
     }
     match = pattern.exec(line);
   }
@@ -263,8 +327,9 @@ function mergeTranslationGroups(
       }
       for (const rawTerm of group.translations) {
         const term = rawTerm.trim();
+        if (!isValidRussianTranslation(term)) continue;
         const key = term.toLowerCase();
-        if (!term || seen.has(key)) continue;
+        if (seen.has(key)) continue;
         seen.add(key);
         target.translations.push(term);
       }
@@ -276,6 +341,43 @@ function mergeTranslationGroups(
     .filter((group): group is DictionaryTranslationGroup =>
       Boolean(group && group.translations.length > 0)
     );
+}
+
+function extractEnglishWikitext(wikitext: string): string {
+  const startMatch = /^==\s*English\s*==\s*$/m.exec(wikitext);
+  if (!startMatch) return '';
+  const start = startMatch.index + startMatch[0].length;
+  const rest = wikitext.slice(start);
+  const nextLanguage = /^==\s*[^=\s][^=]*\s*==\s*$/m.exec(rest);
+  return nextLanguage ? rest.slice(0, nextLanguage.index) : rest;
+}
+
+function extractEnglishLemma(english: string): string | undefined {
+  const patterns = [
+    /\{\{\s*(?:infl|inflection)\s+of\s*\|\s*en\s*\|\s*([^|}]+)/i,
+    /\{\{\s*plural of\s*\|\s*en\s*\|\s*([^|}]+)/i,
+    /\{\{\s*alternative (?:form|spelling) of\s*\|\s*en\s*\|\s*([^|}]+)/i,
+    /\{\{\s*form of\s*\|\s*en\s*\|\s*([^|}]+)/i,
+    /\{\{\s*(?:en-)?(?:third-person singular|ing form|past participle|present participle|simple past|comparative|superlative|feminine|masculine|diminutive|plural|past) of\s*\|\s*(?:en\|)?\s*([^|}]+)/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = pattern.exec(english);
+    if (match?.[1]) return match[1].trim();
+  }
+
+  // Fallback for plain definition lines like
+  // "# simple past and past participle of [[seek]]".
+  const formWord =
+    /\b(?:form|past|participle|plural|tense|singular|comparative|superlative|gerund|inflection|spelling)\b/i;
+  for (const line of english.split(/\r?\n/)) {
+    if (!/^#/.test(line) || !formWord.test(line)) continue;
+    const match =
+      /\bof\s+\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/i.exec(line);
+    if (match?.[1]) return match[1].trim();
+  }
+
+  return undefined;
 }
 
 function parseEnglishWiktionary(english: string): WiktionaryParsed {
@@ -315,6 +417,7 @@ function parseEnglishWiktionary(english: string): WiktionaryParsed {
     if (!/^\*+\s*:?\s*Russian\s*:/i.test(line)) continue;
 
     for (const term of extractRussianTerms(line)) {
+      if (!isValidRussianTranslation(term)) continue;
       const key = term.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -349,33 +452,27 @@ function parseEnglishWiktionary(english: string): WiktionaryParsed {
     ipaMatch = ipaPattern.exec(english);
   }
 
-  const lemmaPatterns = [
-    /\{\{\s*plural of\s*\|\s*en\s*\|\s*([^|}]+)/i,
-    /\{\{\s*inflection of\s*\|\s*en\s*\|\s*([^|}]+)/i,
-    /\{\{\s*(?:en-)?(?:third-person singular|ing form|past|past participle|present participle|simple past) of\s*\|\s*(?:en\|)?\s*([^|}]+)/i,
-    /\{\{\s*alternative form of\s*\|\s*en\s*\|\s*([^|}]+)/i,
-  ];
-  let lemma: string | undefined;
-  for (const pattern of lemmaPatterns) {
-    const match = pattern.exec(english);
-    if (match?.[1]) {
-      lemma = match[1].trim();
-      break;
-    }
-  }
-
-  return { groups, mainTranslation, ipa, hasTranslationSubpage, lemma };
+  return {
+    groups,
+    mainTranslation,
+    ipa,
+    hasTranslationSubpage,
+    lemma: extractEnglishLemma(english),
+  };
 }
 
-async function fetchParsedWiktionaryPage(title: string): Promise<WiktionaryParsed | null> {
-  const wikitext = await fetchWiktionaryWikitext(title);
+async function fetchParsedEnglishPage(title: string): Promise<WiktionaryParsed | null> {
+  const wikitext = await fetchWiktionaryWikitext(EN_WIKTIONARY_API, title);
   if (!wikitext) return null;
   const english = extractEnglishWikitext(wikitext);
   if (!english) return null;
 
   const parsed = parseEnglishWiktionary(english);
   if (parsed.hasTranslationSubpage) {
-    const subWikitext = await fetchWiktionaryWikitext(`${title}/translations`);
+    const subWikitext = await fetchWiktionaryWikitext(
+      EN_WIKTIONARY_API,
+      `${title}/translations`
+    );
     if (subWikitext) {
       const subEnglish = extractEnglishWikitext(subWikitext);
       if (subEnglish) {
@@ -392,21 +489,40 @@ async function fetchParsedWiktionaryPage(title: string): Promise<WiktionaryParse
   return parsed;
 }
 
-async function fetchWiktionaryEntryByTitle(title: string): Promise<WiktionaryEntry> {
-  const parsed = await fetchParsedWiktionaryPage(title);
+const englishEntryCache = new Map<string, Promise<WiktionaryEntry>>();
+
+async function lookupEnglishEntry(title: string): Promise<WiktionaryEntry> {
+  const key = normalizeDictionaryQuery(title).toLowerCase();
+  if (!key) return { translations: [] };
+
+  const cached = englishEntryCache.get(key);
+  if (cached) return cached;
+
+  const promise = fetchEnglishEntryByTitle(key, 0).catch(
+    (): WiktionaryEntry => ({ translations: [] })
+  );
+  englishEntryCache.set(key, promise);
+  return promise;
+}
+
+async function fetchEnglishEntryByTitle(
+  title: string,
+  depth: number
+): Promise<WiktionaryEntry> {
+  const parsed = await fetchParsedEnglishPage(title);
   if (!parsed) return { translations: [] };
 
   let groups = parsed.groups;
   let ipa = parsed.ipa;
+  let lemma = parsed.lemma;
 
-  if (groups.length === 0 && parsed.lemma) {
-    const lemmaTitle = parsed.lemma.trim().toLowerCase();
-    if (lemmaTitle && lemmaTitle !== title) {
-      const lemmaParsed = await fetchParsedWiktionaryPage(lemmaTitle);
-      if (lemmaParsed) {
-        groups = lemmaParsed.groups;
-        if (!ipa) ipa = lemmaParsed.ipa;
-      }
+  if (groups.length === 0 && lemma && depth < 2) {
+    const lemmaKey = normalizeDictionaryQuery(lemma).toLowerCase();
+    if (lemmaKey && lemmaKey !== title) {
+      const lemmaEntry = await lookupEnglishEntry(lemmaKey);
+      groups = lemmaEntry.translations;
+      ipa = ipa ?? lemmaEntry.ipa;
+      lemma = lemma ?? lemmaEntry.lemma;
     }
   }
 
@@ -415,37 +531,274 @@ async function fetchWiktionaryEntryByTitle(title: string): Promise<WiktionaryEnt
     translations: groups,
     mainTranslation: groups[0]?.translations[0] ?? parsed.mainTranslation,
     ipa,
+    lemma,
   };
 }
 
-async function lookupWiktionaryEntry(text: string): Promise<WiktionaryEntry> {
-  const trimmed = text.trim();
-  if (!isDictionaryLookupCandidate(trimmed)) return { translations: [] };
+function extractRussianWiktionaryEnglish(wikitext: string): string {
+  const lines = wikitext.split(/\r?\n/);
+  const englishLines: string[] = [];
+  let inEnglish = false;
 
-  const title = trimmed.toLowerCase().replace(/’/g, "'");
-  const cached = wiktionaryCache.get(title);
+  for (const line of lines) {
+    const language = /^={1,3}\s*\{\{-([a-z-]+)-\}\}\s*={1,3}\s*$/i.exec(line.trim());
+    if (language) {
+      inEnglish = language[1].toLowerCase() === 'en';
+      continue;
+    }
+    if (inEnglish) englishLines.push(line);
+  }
+
+  return englishLines.join('\n');
+}
+
+function russianPosFromHeading(heading: string): string | undefined {
+  const lower = heading.toLowerCase();
+  for (const [ru, en] of RU_PARTS_OF_SPEECH) {
+    if (lower.includes(ru)) return en;
+  }
+  return undefined;
+}
+
+function russianPosFromTemplate(line: string): string | undefined {
+  const match = /\{\{\s*(сущ|гл|глаг|прил|нар|мест|числ|предл|союз|част|межд|фраз)\s+en\b/i.exec(
+    line
+  );
+  if (!match) return undefined;
+  return RU_TEMPLATE_POS[match[1].toLowerCase()];
+}
+
+function parseRussianWiktionaryEnglish(english: string): WiktionaryParsed {
+  const groupsByPos = new Map<string, string[]>();
+  const seen = new Set<string>();
+  let mainTranslation: string | undefined;
+  let ipa: string | undefined;
+  let currentPos: string | undefined;
+  let inMeaning = false;
+
+  const addTerm = (term: string, pos?: string) => {
+    if (!isValidRussianTranslation(term)) return;
+    const key = term.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (!mainTranslation) mainTranslation = term;
+    const posKey = (pos ?? 'meaning').toLowerCase();
+    let bucket = groupsByPos.get(posKey);
+    if (!bucket) {
+      bucket = [];
+      groupsByPos.set(posKey, bucket);
+    }
+    bucket.push(term);
+  };
+
+  for (const rawLine of english.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const heading = /^(={2,6})\s*(.*?)\s*\1\s*$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      const label = heading[2];
+      if (level === 2) {
+        currentPos = russianPosFromHeading(label);
+        inMeaning = false;
+      } else if (/значени/i.test(label)) {
+        inMeaning = true;
+      } else if (
+        /синонимы|антонимы|гиперонимы|гипонимы|родственные|этимология|произношение|фразеологизм|библиограф|морфолог/i.test(
+          label
+        )
+      ) {
+        inMeaning = false;
+      }
+      continue;
+    }
+
+    if (!ipa) {
+      const transcription = /\{\{\s*transcriptions?\s*\|\s*([^|}]+)/i.exec(line);
+      if (transcription) {
+        const value = transcription[1].trim().replace(/^\/+|\/+$/g, '');
+        if (value && !/\.(?:ogg|wav|mp3|oga)$/i.test(value)) ipa = value;
+      }
+    }
+
+    if (!currentPos) {
+      const templatePos = russianPosFromTemplate(line);
+      if (templatePos) currentPos = templatePos;
+    }
+
+    if (!inMeaning || !/^#\s+/.test(line)) continue;
+
+    const withoutExample = line.split('{{пример')[0];
+    // Parenthetical notes often contain links to related words
+    // (e.g. "[[берег]] ([[река|реки]] или [[озеро|озера]])") — they are not
+    // translations of the headword, so strip them before extracting links.
+    const cleaned = withoutExample
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\([^()]*\)/g, ' ');
+
+    const linkedTerms: string[] = [];
+    const linkPattern = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g;
+    let linkMatch = linkPattern.exec(cleaned);
+    while (linkMatch) {
+      const raw = (linkMatch[2] ?? linkMatch[1] ?? '').trim();
+      const term = cleanRussianTranslation(raw);
+      if (isValidRussianTranslation(term)) linkedTerms.push(term);
+      linkMatch = linkPattern.exec(cleaned);
+    }
+
+    if (linkedTerms.length > 0) {
+      for (const term of linkedTerms) addTerm(term, currentPos);
+      continue;
+    }
+
+    const plain = cleanRussianTranslation(cleaned.replace(/^#\s+/, ''))
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!plain) continue;
+
+    for (const part of plain.split(/[,;]\s*/)) {
+      const term = part.replace(/^[-–—\s]+|[-–—\s]+$/g, '').trim();
+      if (term && term.split(/\s+/).length <= 5) addTerm(term, currentPos);
+    }
+  }
+
+  const groups: DictionaryTranslationGroup[] = [];
+  for (const [posKey, translations] of groupsByPos) {
+    groups.push({
+      partOfSpeech: posKey === 'meaning' ? undefined : posKey,
+      translations,
+    });
+  }
+
+  return {
+    groups,
+    mainTranslation,
+    ipa,
+    hasTranslationSubpage: false,
+  };
+}
+
+const russianEntryCache = new Map<string, Promise<WiktionaryEntry>>();
+
+async function lookupRussianEntry(title: string): Promise<WiktionaryEntry> {
+  const key = normalizeDictionaryQuery(title).toLowerCase();
+  if (!key) return { translations: [] };
+
+  const cached = russianEntryCache.get(key);
   if (cached) return cached;
 
-  const promise = fetchWiktionaryEntryByTitle(title).catch(
-    (): WiktionaryEntry => ({ translations: [] })
-  );
-  wiktionaryCache.set(title, promise);
+  const promise = (async (): Promise<WiktionaryEntry> => {
+    const wikitext = await fetchWiktionaryWikitext(RU_WIKTIONARY_API, key);
+    if (!wikitext) return { translations: [] };
+    const english = extractRussianWiktionaryEnglish(wikitext);
+    if (!english) return { translations: [] };
+    const parsed = parseRussianWiktionaryEnglish(english);
+    const groups = mergeTranslationGroups(parsed.groups);
+    return {
+      translations: groups,
+      mainTranslation: groups[0]?.translations[0] ?? parsed.mainTranslation,
+      ipa: parsed.ipa,
+    };
+  })().catch((): WiktionaryEntry => ({ translations: [] }));
+
+  russianEntryCache.set(key, promise);
+  return promise;
+}
+
+function mergeEntries(...entries: WiktionaryEntry[]): WiktionaryEntry {
+  const translations = mergeTranslationGroups(...entries.map((entry) => entry.translations));
+  return {
+    translations,
+    mainTranslation:
+      translations[0]?.translations[0] ??
+      entries.find((entry) => entry.mainTranslation)?.mainTranslation,
+    ipa: entries.find((entry) => entry.ipa)?.ipa,
+    lemma: entries.find((entry) => entry.lemma)?.lemma,
+  };
+}
+
+const dictionaryCache = new Map<string, Promise<WiktionaryEntry>>();
+
+const MAX_DICTIONARY_TRANSLATIONS = 12;
+const MAX_TRANSLATIONS_PER_POS = 8;
+
+/** Keeps the pop-up compact while preserving the most common meanings. */
+function limitTranslationGroups(
+  groups: DictionaryTranslationGroup[]
+): DictionaryTranslationGroup[] {
+  const result: DictionaryTranslationGroup[] = [];
+  let total = 0;
+  for (const group of groups) {
+    if (total >= MAX_DICTIONARY_TRANSLATIONS) break;
+    const remaining = MAX_DICTIONARY_TRANSLATIONS - total;
+    const translations = group.translations.slice(
+      0,
+      Math.min(MAX_TRANSLATIONS_PER_POS, remaining)
+    );
+    if (translations.length === 0) continue;
+    result.push({ ...group, translations });
+    total += translations.length;
+  }
+  return result;
+}
+
+async function lookupDictionaryEntry(text: string): Promise<WiktionaryEntry> {
+  const query = normalizeDictionaryQuery(text);
+  if (!query || query.length > 60) return { translations: [] };
+
+  const key = query.toLowerCase();
+  const cached = dictionaryCache.get(key);
+  if (cached) return cached;
+
+  const promise = (async (): Promise<WiktionaryEntry> => {
+    // Both static dictionaries are queried in parallel so a slow one never
+    // delays the result of the other.
+    const englishPromise = lookupEnglishEntry(key);
+    const russianExactPromise = lookupRussianEntry(key);
+
+    const english = await englishPromise;
+    const russianExact = await russianExactPromise;
+
+    let russianLemma: WiktionaryEntry = { translations: [] };
+    if (english.lemma) {
+      const lemmaKey = normalizeDictionaryQuery(english.lemma).toLowerCase();
+      if (lemmaKey && lemmaKey !== key) {
+        russianLemma = await lookupRussianEntry(lemmaKey);
+      }
+    }
+
+    const russian = mergeEntries(russianExact, russianLemma);
+    const merged = mergeEntries(english, russian);
+    return {
+      translations: limitTranslationGroups(merged.translations),
+      mainTranslation:
+        merged.translations[0]?.translations[0] ??
+        english.mainTranslation ??
+        russian.mainTranslation,
+      ipa: english.ipa ?? russian.ipa,
+      lemma: english.lemma,
+    };
+  })().catch((): WiktionaryEntry => ({ translations: [] }));
+
+  dictionaryCache.set(key, promise);
   return promise;
 }
 
 /**
  * Returns several Russian translations of an English word/phrase (grouped by
- * part of speech) from the static English Wiktionary dictionary.
+ * part of speech) from the static Wiktionary dictionaries.
  */
 export async function lookupDictionaryTranslations(
   text: string
 ): Promise<DictionaryTranslationGroup[]> {
-  const entry = await lookupWiktionaryEntry(text);
+  const entry = await lookupDictionaryEntry(text);
   return entry.translations;
 }
 
 // ---------------------------------------------------------------------------
-// Providers
+// Machine translation providers (sentences/passages only)
 // ---------------------------------------------------------------------------
 
 function baseFor(proxyBase: string | undefined, direct: string): string {
@@ -516,6 +869,35 @@ async function translateWithYandex(
   return translated;
 }
 
+/**
+ * Keyless Google Translate endpoint. Unlike translation-memory APIs it
+ * translates the whole sentence in context and returns clean Russian.
+ */
+async function translateWithGoogle(text: string): Promise<string> {
+  const url = new URL('https://translate.googleapis.com/translate_a/single');
+  url.searchParams.set('client', 'gtx');
+  url.searchParams.set('sl', SOURCE);
+  url.searchParams.set('tl', TARGET);
+  url.searchParams.append('dt', 't');
+  url.searchParams.set('dj', '1');
+  url.searchParams.set('q', text);
+
+  const response = await fetchWithTimeout(url.toString(), {}, 7_000);
+  if (!response.ok) {
+    throw new ProviderError('http', `Google responded ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    sentences?: Array<{ trans?: string }>;
+  };
+  const translated = (data.sentences ?? [])
+    .map((sentence) => sentence.trans ?? '')
+    .join('')
+    .trim();
+  if (!translated) throw new ProviderError('malformed', 'Google returned no translation');
+  return translated;
+}
+
 async function translateWithMyMemory(text: string, proxyBase?: string): Promise<string> {
   const url = new URL(
     `${baseFor(proxyBase, 'https://api.mymemory.translated.net')}/get`
@@ -542,28 +924,35 @@ async function translateWithMyMemory(text: string, proxyBase?: string): Promise<
 // Public cascade
 // ---------------------------------------------------------------------------
 
-export async function translateText(
-  text: string,
-  options: TranslationOptions = {}
-): Promise<TranslationResult> {
-  const trimmed = text.trim();
-  if (!trimmed) throw new Error('Nothing to translate.');
+const sentenceTranslationCache = new Map<string, Promise<TranslationResult>>();
 
-  // Words and short phrases are translated from the static Wiktionary
-  // dictionary first. Machine translators are only a fallback when the word
-  // is missing from the dictionary, and for sentences/longer passages.
-  if (isDictionaryLookupCandidate(trimmed)) {
-    const wiktionary = await lookupWiktionaryEntry(trimmed);
-    if (wiktionary.mainTranslation) {
-      return {
-        text: wiktionary.mainTranslation,
-        provider: 'wiktionary',
-        ipa: wiktionary.ipa,
-        dictionaryTranslations: wiktionary.translations,
-      };
-    }
+function normalizeForComparison(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isValidMachineTranslation(source: string, translated: string): boolean {
+  const normalizedSource = normalizeForComparison(source);
+  const normalizedTranslated = normalizeForComparison(translated);
+  if (!normalizedTranslated || normalizedTranslated === normalizedSource) return false;
+
+  // English source must come back in Russian script.
+  if (/[A-Za-z]/.test(source) && !CYRILLIC_RE.test(translated)) return false;
+
+  // Reject translation-memory junk that echoes the whole source at the end.
+  if (
+    normalizedTranslated.endsWith(normalizedSource) &&
+    normalizedTranslated.length > normalizedSource.length + 2
+  ) {
+    return false;
   }
 
+  return true;
+}
+
+async function translateSentenceWithProviders(
+  trimmed: string,
+  options: TranslationOptions
+): Promise<TranslationResult> {
   const log = await refreshMonthlyLimits();
   const errors: string[] = [];
 
@@ -571,13 +960,8 @@ export async function translateText(
     provider: TranslationProvider,
     translated: string
   ): Promise<TranslationResult> => {
-    const normalizedSource = trimmed.toLowerCase().replace(/\s+/g, ' ');
-    const normalizedTranslated = translated.trim().toLowerCase().replace(/\s+/g, ' ');
-    // Some providers echo the source text unchanged when they have no
-    // translation (e.g. unusual hyphenated words). Treat that as a failure so
-    // the next provider is tried instead of showing the English word as Russian.
-    if (!normalizedTranslated || normalizedTranslated === normalizedSource) {
-      throw new ProviderError('malformed', `${provider} returned the text unchanged`);
+    if (!isValidMachineTranslation(trimmed, translated)) {
+      throw new ProviderError('malformed', `${provider} returned an invalid translation`);
     }
     log.lastProvider = provider;
     log.lastError = undefined;
@@ -621,7 +1005,19 @@ export async function translateText(
     }
   }
 
-  // 3) MyMemory — always available, no key required.
+  // 3) Google — keyless, handles whole sentences in context.
+  if (!log.limits.google.limitReached) {
+    try {
+      const translated = await translateWithGoogle(trimmed);
+      return await record('google', translated);
+    } catch (error) {
+      errors.push(`Google: ${(error as Error).message}`);
+      log.lastError = errors.join(' | ');
+      await saveApiLog(log);
+    }
+  }
+
+  // 4) MyMemory — last resort fallback.
   try {
     const translated = await translateWithMyMemory(trimmed, options.proxyBase);
     return await record('mymemory', translated);
@@ -631,4 +1027,47 @@ export async function translateText(
     await saveApiLog(log);
     throw new Error('No translation available.');
   }
+}
+
+export async function translateText(
+  text: string,
+  options: TranslationOptions = {}
+): Promise<TranslationResult> {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error('Nothing to translate.');
+
+  const isSingleToken = !/\s/.test(trimmed);
+  const dictionaryQuery = normalizeDictionaryQuery(trimmed);
+
+  // Words and short phrases: static dictionaries only.
+  if (isDictionaryLookupCandidate(trimmed)) {
+    const dictionary = await lookupDictionaryEntry(dictionaryQuery);
+    if (dictionary.mainTranslation) {
+      return {
+        text: dictionary.mainTranslation,
+        provider: 'wiktionary',
+        ipa: dictionary.ipa,
+        lemma: dictionary.lemma,
+        dictionaryTranslations: dictionary.translations,
+      };
+    }
+  }
+
+  // A single word is never sent to a machine translator. If neither static
+  // dictionary has it, report that instead of showing guessed garbage.
+  if (isSingleToken) {
+    throw new Error('No dictionary translation found.');
+  }
+
+  // Multi-word sentences/passages: translate the whole text in context.
+  const cacheKey = normalizeForComparison(trimmed);
+  const cached = sentenceTranslationCache.get(cacheKey);
+  if (cached) return cached;
+
+  const promise = translateSentenceWithProviders(trimmed, options).catch((error) => {
+    sentenceTranslationCache.delete(cacheKey);
+    throw error;
+  });
+  sentenceTranslationCache.set(cacheKey, promise);
+  return promise;
 }

@@ -284,6 +284,7 @@ export function defaultApiLog(): ApiLog {
     limits: {
       deepl: { limitReached: false },
       yandex: { limitReached: false },
+      google: { limitReached: false },
       mymemory: { limitReached: false },
     },
     lastResetMonth: monthKey(),

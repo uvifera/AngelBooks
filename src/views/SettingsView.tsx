@@ -319,7 +319,7 @@ export function SettingsView({ onBack }: SettingsViewProps) {
           />
           <div className="rounded-[12px] bg-tinted px-3.5 py-2.5 text-[11px] leading-[16px] text-dim">
             <p>
-              Cascade: <span className="font-semibold text-ink">DeepL → Yandex → MyMemory</span>.
+              Cascade: <span className="font-semibold text-ink">DeepL → Yandex → Google → MyMemory</span>.
               Quotas reset automatically on the 1st of each month.
             </p>
             {apiLog && (
